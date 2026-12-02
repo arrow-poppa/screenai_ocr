@@ -57,15 +57,24 @@ jobs:
           parse_cipd_id() {
             python3 - "$1" <<'PY'
           import json, sys
-          r = json.load(open(sys.argv[1]))["result"]
-          if isinstance(r, dict):
-              if "instance_id" in r:
-                  print(r["instance_id"])
-              else:
-                  first_list = next(iter(r.values()))
-                  print(first_list[0]["instance_id"])
-          else:
-              print(r[0]["instance_id"])
+          def find_id(obj):
+              if isinstance(obj, dict):
+                  if "instance_id" in obj and isinstance(obj["instance_id"], str):
+                      return obj["instance_id"]
+                  for v in obj.values():
+                      res = find_id(v)
+                      if res:
+                          return res
+              elif isinstance(obj, list):
+                  for v in obj:
+                      res = find_id(v)
+                      if res:
+                          return res
+              return None
+          data = json.load(open(sys.argv[1]))
+          iid = find_id(data)
+          assert iid, f"No instance_id in {data}"
+          print(iid)
           PY
           }
 
