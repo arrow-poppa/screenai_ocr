@@ -22,9 +22,12 @@ target_include_directories(tflite_prebuilt INTERFACE
   "${TFLITE_BUILD_DIR}/abseil-cpp"
   "${TFLITE_BUILD_DIR}/xnnpack/include"
   "${TFLITE_BUILD_DIR}/pthreadpool-source/include")
-target_link_libraries(tflite_prebuilt INTERFACE ${TFLITE_LIBS})
 if(APPLE)
-  target_link_libraries(tflite_prebuilt INTERFACE "-framework Foundation")
+  target_link_libraries(tflite_prebuilt INTERFACE ${TFLITE_LIBS} "-framework Foundation")
+elseif(ANDROID)
+  target_link_libraries(tflite_prebuilt INTERFACE "-Wl,--start-group" ${TFLITE_LIBS} "-Wl,--end-group" log dl m)
+else()
+  target_link_libraries(tflite_prebuilt INTERFACE "-Wl,--start-group" ${TFLITE_LIBS} "-Wl,--end-group" pthread dl m)
 endif()
 
 # Core library: every src/*.cc
@@ -67,4 +70,7 @@ if(HAVE_ALL_STAGES)
   add_executable(bench_ocr capi/bench_ocr.cc capi/ocr_engine.cc)
   target_include_directories(bench_ocr PRIVATE capi)
   target_link_libraries(bench_ocr screenai_core)
+  add_executable(spike_bench capi/spike_bench.cc capi/ocr_engine.cc)
+  target_include_directories(spike_bench PRIVATE capi)
+  target_link_libraries(spike_bench screenai_core)
 endif()
