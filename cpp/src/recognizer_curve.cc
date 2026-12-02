@@ -11,6 +11,10 @@
 // The thin-plate-spline system is solved with the same Eigen version and float mode as the original (vendored in
 // third_party/eigen; other Eigen versions round differently). The namespace is renamed so these template
 // instantiations never merge with the (older) Eigen inside the TensorFlow Lite libraries.
+// third_party/eigen only vendors arch/Default and arch/NEON, so disable SIMD vectorization on non-ARM targets.
+#if !defined(__aarch64__) && !defined(__arm__)
+#define EIGEN_DONT_VECTORIZE
+#endif
 #define Eigen screenai_eigen
 #include "../../third_party/eigen/Eigen/Core"
 #include "../../third_party/eigen/Eigen/LU"
