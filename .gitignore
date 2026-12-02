@@ -1,6 +1,7 @@
 # Allow-list: only the reimplementation, its tests and tooling are tracked.
 /*
 !/.gitignore
+!/.github/
 !/README.md
 !/LICENSE
 !/cpp/

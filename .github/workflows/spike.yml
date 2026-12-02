@@ -1,0 +1,514 @@
+# SPDX-License-Identifier: MPL-2.0
+name: ScreenAI OCR Spike (Stage 5F)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'feat/**'
+
+permissions:
+  contents: read
+
+env:
+  TF_TAG: v2.21.0
+  XNNPACK_REV: 28d1fc6d908bc4d80920be989177b7eb1a4aebc8
+  CPUINFO_REV: 66ee79c038d70dad9f08705b2c9b3e58f6d8f512
+  PTHREADPOOL_REV: 15a6644ba1c45f1acc16ac1e883efc3e56c6bed2
+  KLEIDIAI_REV: 5147983e14600ce7f8a6583dc04ba07753ac54c4
+  TFLITE_CACHE_VER: v1-nofma-pic
+  ANDROID_NDK_VER: r27c
+  ANDROID_NDK_SDK_DIR: 27.2.12479018
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Deliverable E + CIPD version resolution
+  # ---------------------------------------------------------------------------
+  probe-cipd:
+    name: "E: CIPD Range Probe & Resolve"
+    runs-on: ubuntu-latest
+    outputs:
+      amd64_instance: ${{ steps.resolve.outputs.amd64_instance }}
+      arm64_instance: ${{ steps.resolve.outputs.arm64_instance }}
+      has_linux_arm64: ${{ steps.resolve.outputs.has_linux_arm64 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run stdlib CIPD HTTP Range probe (Deliverable E)
+        run: |
+          python3 tools/cipd_range_probe.py \
+            --version latest \
+            --platforms linux-amd64 linux-arm64 \
+            --json-out cipd-probe.json \
+            --md-out cipd-probe.md
+          cat cipd-probe.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Resolve concrete CIPD instance IDs via cipd CLI
+        id: resolve
+        run: |
+          curl -fsSL "https://chrome-infra-packages.appspot.com/client?platform=linux-amd64&version=latest" -o /tmp/cipd
+          chmod +x /tmp/cipd
+
+          /tmp/cipd resolve chromium/third_party/screen-ai/linux-amd64 -version latest -json-output /tmp/res_amd64.json
+          AMD64_ID=$(python3 -c 'import json; print(json.load(open("/tmp/res_amd64.json"))["result"]["instance_id"])')
+          echo "Resolved linux-amd64 latest -> $AMD64_ID"
+          echo "amd64_instance=$AMD64_ID" >> "$GITHUB_OUTPUT"
+
+          if /tmp/cipd resolve chromium/third_party/screen-ai/linux-arm64 -version latest -json-output /tmp/res_arm64.json; then
+            ARM64_ID=$(python3 -c 'import json; print(json.load(open("/tmp/res_arm64.json"))["result"]["instance_id"])')
+            echo "Resolved linux-arm64 latest -> $ARM64_ID"
+            echo "arm64_instance=$ARM64_ID" >> "$GITHUB_OUTPUT"
+            echo "has_linux_arm64=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "linux-arm64 package NOT found on CIPD"
+            echo "arm64_instance=" >> "$GITHUB_OUTPUT"
+            echo "has_linux_arm64=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          {
+            echo "### Resolved CIPD Versions"
+            echo "- \`chromium/third_party/screen-ai/linux-amd64\`: \`$AMD64_ID\`"
+            echo "- \`chromium/third_party/screen-ai/linux-arm64\`: \`${ARM64_ID:-unavailable}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload CIPD probe metadata artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cipd-probe-report
+          retention-days: 7
+          path: |
+            cipd-probe.json
+            cipd-probe.md
+
+  # ---------------------------------------------------------------------------
+  # Dedicated open-source TFLite build + cache jobs (all 3 run in parallel)
+  # ---------------------------------------------------------------------------
+  build-tflite-arm64:
+    name: "Cache TFLite (linux-arm64)"
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang cmake ninja-build curl tar
+
+      - name: Cache open-source TFLite prebuilt (linux-arm64)
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/tflite_prebuilt_arm64
+          key: tflite-${{ env.TFLITE_CACHE_VER }}-linux-arm64-${{ env.TF_TAG }}-${{ env.XNNPACK_REV }}-${{ env.CPUINFO_REV }}-${{ env.PTHREADPOOL_REV }}-${{ env.KLEIDIAI_REV }}
+
+      - name: Build TFLite (linux-arm64, if cache miss)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          bash tools/ci_build_tflite.sh linux-arm64 /tmp/tf_src /tmp/tflite_prebuilt_arm64
+
+  build-tflite-x64:
+    name: "Cache TFLite (linux-amd64)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang cmake ninja-build curl tar
+
+      - name: Cache open-source TFLite prebuilt (linux-amd64)
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/tflite_prebuilt_x64
+          key: tflite-${{ env.TFLITE_CACHE_VER }}-linux-amd64-${{ env.TF_TAG }}-${{ env.XNNPACK_REV }}-${{ env.CPUINFO_REV }}-${{ env.PTHREADPOOL_REV }}-${{ env.KLEIDIAI_REV }}
+
+      - name: Build TFLite (linux-amd64, if cache miss)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          bash tools/ci_build_tflite.sh linux-amd64 /tmp/tf_src /tmp/tflite_prebuilt_x64
+
+  build-tflite-android:
+    name: "Cache TFLite (android-arm64-v8a)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake ninja-build curl tar unzip
+
+      - name: Cache open-source TFLite prebuilt (android-arm64-v8a)
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/tflite_prebuilt_android_arm64
+          key: tflite-${{ env.TFLITE_CACHE_VER }}-android-arm64-v8a-api26-${{ env.ANDROID_NDK_VER }}-${{ env.TF_TAG }}-${{ env.XNNPACK_REV }}-${{ env.CPUINFO_REV }}-${{ env.PTHREADPOOL_REV }}-${{ env.KLEIDIAI_REV }}
+
+      - name: Setup pinned Android NDK & build TFLite (if cache miss)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          PREINSTALLED="/usr/local/lib/android/sdk/ndk/${{ env.ANDROID_NDK_SDK_DIR }}"
+          if [ -d "$PREINSTALLED" ]; then
+            NDK_DIR="$PREINSTALLED"
+          else
+            NDK_DIR="/tmp/android-ndk-${{ env.ANDROID_NDK_VER }}"
+            curl -fsSL "https://dl.google.com/android/repository/android-ndk-${{ env.ANDROID_NDK_VER }}-linux.zip" -o /tmp/ndk.zip
+            unzip -q /tmp/ndk.zip -d /tmp
+            rm -f /tmp/ndk.zip
+          fi
+          bash tools/ci_build_tflite.sh android-arm64-v8a /tmp/tf_src /tmp/tflite_prebuilt_android_arm64 "$NDK_DIR"
+
+  # ---------------------------------------------------------------------------
+  # Deliverables A, B, C, D, and F (arm64 proxy)
+  # ---------------------------------------------------------------------------
+  arm64-gate-and-bench:
+    name: "A/B/C/D/F: Gate, Tests & Bench (ubuntu-24.04-arm)"
+    runs-on: ubuntu-24.04-arm
+    needs: [probe-cipd, build-tflite-arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build, font, and measurement tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build curl tar time \
+            python3-pil libraqm0 libharfbuzz0b libfribidi0 \
+            fonts-noto-cjk fonts-noto-core
+
+      - name: Restore cached open-source TFLite prebuilt (linux-arm64)
+        uses: actions/cache@v4
+        with:
+          path: /tmp/tflite_prebuilt_arm64
+          key: tflite-${{ env.TFLITE_CACHE_VER }}-linux-arm64-${{ env.TF_TAG }}-${{ env.XNNPACK_REV }}-${{ env.CPUINFO_REV }}-${{ env.PTHREADPOOL_REV }}-${{ env.KLEIDIAI_REV }}
+
+      - name: Fetch TF headers (TFLite cache hit)
+        run: |
+          bash tools/ci_build_tflite.sh linux-arm64 /tmp/tf_src /tmp/tflite_prebuilt_arm64
+
+      - name: Build screenai_ocr targets
+        run: |
+          cmake -S cpp -B cpp/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DTFLITE_SOURCE_DIR=/tmp/tf_src \
+            -DTFLITE_BUILD_DIR=/tmp/tflite_prebuilt_arm64
+          ninja -C cpp/build chromescreenai run_ocr bench_ocr spike_bench
+          ls -lh cpp/build/libchromescreenai.so cpp/build/run_ocr cpp/build/bench_ocr cpp/build/spike_bench
+
+      - name: Fetch ScreenAI package fresh from CIPD (ephemeral, never cached/uploaded)
+        id: fetch-models
+        run: |
+          curl -fsSL "https://chrome-infra-packages.appspot.com/client?platform=linux-arm64&version=latest" -o /tmp/cipd
+          chmod +x /tmp/cipd
+          rm -rf /tmp/screenai_models
+          mkdir -p /tmp/screenai_models
+
+          if [ "${{ needs.probe-cipd.outputs.has_linux_arm64 }}" = "true" ]; then
+            PKG="chromium/third_party/screen-ai/linux-arm64"
+            VER="${{ needs.probe-cipd.outputs.arm64_instance }}"
+          else
+            PKG="chromium/third_party/screen-ai/linux-amd64"
+            VER="${{ needs.probe-cipd.outputs.amd64_instance }}"
+          fi
+          echo "Fetching $PKG @ $VER into /tmp/screenai_models"
+          printf '%s %s\n' "$PKG" "$VER" | /tmp/cipd export -root /tmp/screenai_models -ensure-file -
+
+          MODEL_DIR=$(dirname "$(find /tmp/screenai_models -type d -name gocr | head -n 1)")
+          ORIG_LIB=$(find /tmp/screenai_models -name 'libchromescreenai.so' | head -n 1 || true)
+          echo "Discovered MODEL_DIR=$MODEL_DIR"
+          echo "Discovered ORIG_LIB=$ORIG_LIB"
+          echo "Package layout (top 3 levels, metadata only):"
+          find /tmp/screenai_models -maxdepth 3 -printf '%p (%s bytes)\n' | sort | head -n 80
+          echo "model_dir=$MODEL_DIR" >> "$GITHUB_OUTPUT"
+          echo "orig_lib=$ORIG_LIB" >> "$GITHUB_OUTPUT"
+
+      - name: "Deliverable A: Correctness Gate (original vs ours on linux-arm64)"
+        if: needs.probe-cipd.outputs.has_linux_arm64 == 'true'
+        run: |
+          python3 tools/spike_gate.py gate \
+            --orig-lib "${{ steps.fetch-models.outputs.orig_lib }}" \
+            --our-lib "$PWD/cpp/build/libchromescreenai.so" \
+            --model-dir "${{ steps.fetch-models.outputs.model_dir }}" \
+            --testdata-dir testdata \
+            --require-byte-identical \
+            --json-out gate-arm64.json \
+            --md-out gate-arm64.md
+          cat gate-arm64.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Generate synthetic test pages (Noto fonts, OFL)
+        run: |
+          python3 tools/gen_spike_pages.py --out-dir /tmp/spike_pages
+          ls -lh /tmp/spike_pages
+
+      - name: "Deliverable C: Missing-recognizer fallback test"
+        run: |
+          python3 tools/spike_gate.py fallback \
+            --our-lib "$PWD/cpp/build/libchromescreenai.so" \
+            --model-dir "${{ steps.fetch-models.outputs.model_dir }}" \
+            --image /tmp/spike_pages/script_kore.png \
+            --omit-prefix kore \
+            --json-out fallback.json \
+            --md-out fallback.md
+          cat fallback.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Deliverable D: Real per-script file sets (SCREENAI_LOG_READS=1)"
+        run: |
+          python3 tools/spike_gate.py filesets \
+            --run-ocr "$PWD/cpp/build/run_ocr" \
+            --model-dir "${{ steps.fetch-models.outputs.model_dir }}" \
+            --pages-manifest /tmp/spike_pages/manifest.json \
+            --json-out filesets.json \
+            --md-out filesets.md
+          cat filesets.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Deliverable F: Benchmarks (ubuntu-24.04-arm proxy)"
+        run: |
+          python3 tools/spike_gate.py bench \
+            --spike-bench "$PWD/cpp/build/spike_bench" \
+            --model-dir "${{ steps.fetch-models.outputs.model_dir }}" \
+            --pages-manifest /tmp/spike_pages/manifest.json \
+            --arch-label linux-arm64 \
+            --runs 12 \
+            --json-out bench-results.json \
+            --md-out bench-results.md
+          cat bench-results.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Delete ephemeral Google files
+        if: always()
+        run: |
+          rm -rf /tmp/screenai_models /tmp/cipd
+
+      - name: Upload derived reports only (no Google files)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm64-spike-results
+          retention-days: 7
+          path: |
+            gate-arm64.json
+            gate-arm64.md
+            fallback.json
+            fallback.md
+            filesets.json
+            filesets.md
+            bench-results.json
+            bench-results.md
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # Deliverable F (x64 reference) + fallback Gate A if linux-arm64 didn't exist
+  # ---------------------------------------------------------------------------
+  x64-bench:
+    name: "F: Reference Bench (ubuntu-latest x64)"
+    runs-on: ubuntu-latest
+    needs: [probe-cipd, build-tflite-x64, arm64-gate-and-bench]
+    if: always() && needs.probe-cipd.result == 'success' && needs.build-tflite-x64.result == 'success' && (needs.probe-cipd.outputs.has_linux_arm64 != 'true' || needs.arm64-gate-and-bench.result == 'success')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build, font, and measurement tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build curl tar time \
+            python3-pil libraqm0 libharfbuzz0b libfribidi0 \
+            fonts-noto-cjk fonts-noto-core
+
+      - name: Restore cached open-source TFLite prebuilt (linux-amd64)
+        uses: actions/cache@v4
+        with:
+          path: /tmp/tflite_prebuilt_x64
+          key: tflite-${{ env.TFLITE_CACHE_VER }}-linux-amd64-${{ env.TF_TAG }}-${{ env.XNNPACK_REV }}-${{ env.CPUINFO_REV }}-${{ env.PTHREADPOOL_REV }}-${{ env.KLEIDIAI_REV }}
+
+      - name: Fetch TF headers (TFLite cache hit)
+        run: |
+          bash tools/ci_build_tflite.sh linux-amd64 /tmp/tf_src /tmp/tflite_prebuilt_x64
+
+      - name: Build screenai_ocr targets (x64, SCREENAI_X86_COMPAT=1 default)
+        run: |
+          cmake -S cpp -B cpp/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DTFLITE_SOURCE_DIR=/tmp/tf_src \
+            -DTFLITE_BUILD_DIR=/tmp/tflite_prebuilt_x64
+          ninja -C cpp/build chromescreenai run_ocr bench_ocr spike_bench
+
+      - name: Fetch ScreenAI linux-amd64 package fresh from CIPD (ephemeral)
+        id: fetch-models
+        run: |
+          curl -fsSL "https://chrome-infra-packages.appspot.com/client?platform=linux-amd64&version=latest" -o /tmp/cipd
+          chmod +x /tmp/cipd
+          rm -rf /tmp/screenai_models
+          mkdir -p /tmp/screenai_models
+          printf 'chromium/third_party/screen-ai/linux-amd64 %s\n' "${{ needs.probe-cipd.outputs.amd64_instance }}" \
+            | /tmp/cipd export -root /tmp/screenai_models -ensure-file -
+          MODEL_DIR=$(dirname "$(find /tmp/screenai_models -type d -name gocr | head -n 1)")
+          ORIG_LIB=$(find /tmp/screenai_models -name 'libchromescreenai.so' | head -n 1 || true)
+          echo "model_dir=$MODEL_DIR" >> "$GITHUB_OUTPUT"
+          echo "orig_lib=$ORIG_LIB" >> "$GITHUB_OUTPUT"
+
+      - name: "Fallback Gate A on x64 (only if linux-arm64 did not exist on CIPD)"
+        if: needs.probe-cipd.outputs.has_linux_arm64 != 'true'
+        run: |
+          python3 tools/spike_gate.py gate \
+            --orig-lib "${{ steps.fetch-models.outputs.orig_lib }}" \
+            --our-lib "$PWD/cpp/build/libchromescreenai.so" \
+            --model-dir "${{ steps.fetch-models.outputs.model_dir }}" \
+            --testdata-dir testdata \
+            --json-out gate-x64.json \
+            --md-out gate-x64.md
+          cat gate-x64.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Generate synthetic test pages
+        run: |
+          python3 tools/gen_spike_pages.py --out-dir /tmp/spike_pages
+
+      - name: "Deliverable F: Benchmarks (ubuntu-latest x64 reference)"
+        run: |
+          python3 tools/spike_gate.py bench \
+            --spike-bench "$PWD/cpp/build/spike_bench" \
+            --model-dir "${{ steps.fetch-models.outputs.model_dir }}" \
+            --pages-manifest /tmp/spike_pages/manifest.json \
+            --arch-label linux-x86_64 \
+            --runs 12 \
+            --json-out bench-results.json \
+            --md-out bench-results.md
+          cat bench-results.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Delete ephemeral Google files
+        if: always()
+        run: |
+          rm -rf /tmp/screenai_models /tmp/cipd
+
+      - name: Upload x64 benchmark numbers only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x64-bench-results
+          retention-days: 7
+          path: |
+            bench-results.json
+            bench-results.md
+            gate-x64.json
+            gate-x64.md
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # Deliverable G: Android arm64-v8a cross-compile proof (build only, no Google files)
+  # ---------------------------------------------------------------------------
+  android-arm64:
+    name: "G: Android arm64-v8a Build Proof"
+    runs-on: ubuntu-latest
+    needs: [build-tflite-android]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake ninja-build curl tar unzip
+
+      - name: Setup pinned Android NDK (${{ env.ANDROID_NDK_VER }} / ${{ env.ANDROID_NDK_SDK_DIR }})
+        id: ndk
+        run: |
+          PREINSTALLED="/usr/local/lib/android/sdk/ndk/${{ env.ANDROID_NDK_SDK_DIR }}"
+          if [ -d "$PREINSTALLED" ]; then
+            NDK_DIR="$PREINSTALLED"
+            echo "Using preinstalled pinned NDK at $NDK_DIR"
+          else
+            NDK_DIR="/tmp/android-ndk-${{ env.ANDROID_NDK_VER }}"
+            if [ ! -d "$NDK_DIR" ]; then
+              curl -fsSL "https://dl.google.com/android/repository/android-ndk-${{ env.ANDROID_NDK_VER }}-linux.zip" -o /tmp/ndk.zip
+              unzip -q /tmp/ndk.zip -d /tmp
+              rm -f /tmp/ndk.zip
+            fi
+            echo "Downloaded pinned NDK to $NDK_DIR"
+          fi
+          cat "$NDK_DIR/source.properties"
+          echo "ndk_dir=$NDK_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached open-source TFLite prebuilt (android-arm64-v8a)
+        uses: actions/cache@v4
+        with:
+          path: /tmp/tflite_prebuilt_android_arm64
+          key: tflite-${{ env.TFLITE_CACHE_VER }}-android-arm64-v8a-api26-${{ env.ANDROID_NDK_VER }}-${{ env.TF_TAG }}-${{ env.XNNPACK_REV }}-${{ env.CPUINFO_REV }}-${{ env.PTHREADPOOL_REV }}-${{ env.KLEIDIAI_REV }}
+
+      - name: Fetch TF headers (TFLite cache hit)
+        run: |
+          bash tools/ci_build_tflite.sh android-arm64-v8a /tmp/tf_src /tmp/tflite_prebuilt_android_arm64 "${{ steps.ndk.outputs.ndk_dir }}"
+
+      - name: Cross-compile libchromescreenai.so (android-arm64-v8a, API 26)
+        run: |
+          cmake -S cpp -B cpp/build-android -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="${{ steps.ndk.outputs.ndk_dir }}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DANDROID_STL=c++_static \
+            -DTFLITE_SOURCE_DIR=/tmp/tf_src \
+            -DTFLITE_BUILD_DIR=/tmp/tflite_prebuilt_android_arm64
+          ninja -C cpp/build-android chromescreenai
+
+      - name: Strip and verify exported symbols against cpp/capi/exports.txt
+        run: |
+          LLVM_BIN="${{ steps.ndk.outputs.ndk_dir }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          RAW_SO="cpp/build-android/libchromescreenai.so"
+          STRIPPED_SO="android-arm64-v8a-libchromescreenai.so"
+          cp "$RAW_SO" "$STRIPPED_SO"
+          "$LLVM_BIN/llvm-strip" --strip-unneeded "$STRIPPED_SO"
+
+          RAW_BYTES=$(stat -c%s "$RAW_SO")
+          STRIP_BYTES=$(stat -c%s "$STRIPPED_SO")
+          "$LLVM_BIN/llvm-nm" -D --defined-only "$STRIPPED_SO" > android-exports-nm.txt
+          "$LLVM_BIN/llvm-readelf" -d "$STRIPPED_SO" | grep NEEDED > android-needed.txt || true
+
+          python3 - <<'PY'
+          from pathlib import Path
+          expected = sorted(line.strip().lstrip("_") for line in Path("cpp/capi/exports.txt").read_text().splitlines() if line.strip())
+          nm_lines = Path("android-exports-nm.txt").read_text().splitlines()
+          defined_funcs = sorted(
+              parts[2]
+              for line in nm_lines
+              for parts in [line.split()]
+              if len(parts) >= 3 and parts[1] == "T"
+          )
+          print("Expected exports:", expected)
+          print("Defined T exports:", defined_funcs)
+          assert defined_funcs == expected, f"Export mismatch!\nExpected: {expected}\nActual:   {defined_funcs}"
+          print("PASS: Exported T symbols match cpp/capi/exports.txt exactly (10/10).")
+          PY
+
+          {
+            echo "## Deliverable G — Android arm64-v8a Build Proof"
+            echo ""
+            echo "- **NDK:** \`${{ env.ANDROID_NDK_VER }}\` (\`${{ env.ANDROID_NDK_SDK_DIR }}\`), \`ANDROID_ABI=arm64-v8a\`, \`ANDROID_PLATFORM=android-26\`, \`ANDROID_STL=c++_static\`"
+            echo "- **Unstripped \`.so\` size:** $RAW_BYTES bytes ($(awk "BEGIN{printf \"%.2f\", $RAW_BYTES/1048576}") MiB)"
+            echo "- **Stripped \`.so\` size:** **$STRIP_BYTES bytes ($(awk "BEGIN{printf \"%.2f\", $STRIP_BYTES/1048576}") MiB)**"
+            echo "- **Export check vs \`cpp/capi/exports.txt\`:** **PASS (10/10 exact match)**"
+            echo ""
+            echo "### \`llvm-nm -D --defined-only\`"
+            echo '```'
+            cat android-exports-nm.txt
+            echo '```'
+            echo "### Dynamic dependencies (\`NEEDED\`)"
+            echo '```'
+            cat android-needed.txt
+            echo '```'
+          } | tee android-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Android arm64-v8a libchromescreenai.so (MPL-2.0 + Apache-2.0 only)
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-libchromescreenai
+          retention-days: 7
+          path: |
+            android-arm64-v8a-libchromescreenai.so
+            android-exports-nm.txt
+            android-needed.txt
+            android-report.md
