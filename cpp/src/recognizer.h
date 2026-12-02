@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,7 @@ class LineRecognizer {
   int maximum_iterations_ = 2;
   bool light_ = false;
   std::map<std::string, std::unique_ptr<rec::ScriptRecognizer>> recognizers_;
+  std::set<std::string> missing_logged_;
 };
 
 }  // namespace screenai

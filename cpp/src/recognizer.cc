@@ -269,6 +269,18 @@ class ScriptRecognizer {
   std::map<std::string, int> out_tensor_;  // signature output name -> tensor index
 };
 
+namespace {
+
+int EnvPositiveInt(const char* name, int fallback) {
+  const char* v = std::getenv(name);
+  if (!v || !*v) return fallback;
+  char* end = nullptr;
+  const long n = std::strtol(v, &end, 10);
+  return (end != v && *end == '\0' && n >= 1) ? static_cast<int>(n) : fallback;
+}
+
+}  // namespace
+
 std::unique_ptr<ScriptRecognizer> ScriptRecognizer::Create(const Resources& res, const std::string& config_file,
                                                            std::string* error) {
   std::unique_ptr<ScriptRecognizer> r(new ScriptRecognizer());
@@ -277,6 +289,9 @@ std::unique_ptr<ScriptRecognizer> ScriptRecognizer::Create(const Resources& res,
     *error = "cannot read recognizer config " + config_file;
     return nullptr;
   }
+  // Opt-in overrides (unset leaves the shipped config values untouched).
+  r->cfg_.pool_size = EnvPositiveInt("SCREENAI_POOL_SIZE", r->cfg_.pool_size);
+  r->cfg_.interpreter_threads = EnvPositiveInt("SCREENAI_NUM_THREADS", r->cfg_.interpreter_threads);
   std::string model;
   if (!res.Read(kModelDir + r->cfg_.model_path, &model)) {
     *error = "cannot read " + r->cfg_.model_path;
@@ -1139,6 +1154,13 @@ bool LineRecognizer::Recognize(const RgbaImage& rgba, const GrayImage& gray, Pag
     }
     order = kept;
     for (const auto& [key, which] : second) {
+      if (!Get(key)) {
+        if (missing_logged_.insert(key).second) {
+          std::fprintf(stderr, "LineRecognizer: recognizer '%s' unavailable, keeping first-pass result\n", key.c_str());
+        }
+        order.insert(order.end(), which.begin(), which.end());
+        continue;
+      }
       if (!run_pass(key, which)) return false;
       order.insert(order.end(), which.begin(), which.end());
     }

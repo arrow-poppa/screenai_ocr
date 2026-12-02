@@ -1754,13 +1754,27 @@ std::vector<DetectorPyramidLevel> DetectorPyramid(const Resources& res, const Gr
   return out;
 }
 
+namespace {
+
+int EnvPositiveInt(const char* name, int fallback) {
+  const char* v = std::getenv(name);
+  if (!v || !*v) return fallback;
+  char* end = nullptr;
+  const long n = std::strtol(v, &end, 10);
+  return (end != v && *end == '\0' && n >= 1) ? static_cast<int>(n) : fallback;
+}
+
+}  // namespace
+
 std::unique_ptr<TextDetector> TextDetector::Create(const Resources& res) {
   std::string cfg_bytes, model_bytes;
   if (!res.Read(kConfigPath, &cfg_bytes) || !res.Read(kModelPath, &model_bytes)) return nullptr;
   std::unique_ptr<TextDetector> d(new TextDetector());
   d->config_ = std::make_unique<Config>();
   if (!ParseConfig(cfg_bytes, d->config_.get())) return nullptr;
-  d->model_ = TfliteModel::Create(std::move(model_bytes), d->config_->num_threads);
+  // Opt-in override (unset leaves the shipped config value untouched).
+  const int num_threads = EnvPositiveInt("SCREENAI_NUM_THREADS", d->config_->num_threads);
+  d->model_ = TfliteModel::Create(std::move(model_bytes), num_threads);
   if (!d->model_) return nullptr;
   return d;
 }

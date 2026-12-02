@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "resources.h"
 
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 
@@ -29,6 +32,13 @@ std::shared_ptr<Resources> Resources::FromCallbacks(SizeFn size_fn, ContentFn co
   return r;
 }
 
-bool Resources::Read(const std::string& relative_path, std::string* out) const { return read_(relative_path, out); }
+bool Resources::Read(const std::string& relative_path, std::string* out) const {
+  const bool ok = read_(relative_path, out);
+  if (const char* v = std::getenv("SCREENAI_LOG_READS"); v && *v && std::strcmp(v, "0") != 0) {
+    std::fprintf(stderr, "SCREENAI_READ\t%s\t%zu\t%d\n", relative_path.c_str(), ok ? out->size() : size_t{0},
+                 ok ? 1 : 0);
+  }
+  return ok;
+}
 
 }  // namespace screenai
