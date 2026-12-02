@@ -14,10 +14,15 @@ Uses OFL Noto fonts (Noto Sans/Serif CJK, Noto Sans, Arabic, Devanagari, Thai) v
       * script_latn.png, script_jpan.png, script_kore.png, script_hani.png,
         script_arab.png, script_cyrl.png, script_deva.png, script_thai.png
 """
-import argparse
-import json
 import os
 import sys
+
+# Avoid shadowing stdlib modules (e.g. tools/inspect.py vs stdlib inspect) when run without -I.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path = [p for p in sys.path if os.path.abspath(p or ".") != _HERE]
+
+import argparse
+import json
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, features
 

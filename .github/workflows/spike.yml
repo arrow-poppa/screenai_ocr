@@ -36,7 +36,7 @@ jobs:
 
       - name: Run stdlib CIPD HTTP Range probe (Deliverable E)
         run: |
-          python3 tools/cipd_range_probe.py \
+          python3 -I tools/cipd_range_probe.py \
             --version latest \
             --platforms linux-amd64 linux-arm64 \
             --json-out cipd-probe.json \
@@ -230,7 +230,7 @@ jobs:
       - name: "Deliverable A: Correctness Gate (original vs ours on linux-arm64)"
         if: needs.probe-cipd.outputs.has_linux_arm64 == 'true'
         run: |
-          python3 tools/spike_gate.py gate \
+          python3 -I tools/spike_gate.py gate \
             --orig-lib "${{ steps.fetch-models.outputs.orig_lib }}" \
             --our-lib "$PWD/cpp/build/libchromescreenai.so" \
             --model-dir "${{ steps.fetch-models.outputs.model_dir }}" \
@@ -242,12 +242,12 @@ jobs:
 
       - name: Generate synthetic test pages (Noto fonts, OFL)
         run: |
-          python3 tools/gen_spike_pages.py --out-dir /tmp/spike_pages
+          python3 -I tools/gen_spike_pages.py --out-dir /tmp/spike_pages
           ls -lh /tmp/spike_pages
 
       - name: "Deliverable C: Missing-recognizer fallback test"
         run: |
-          python3 tools/spike_gate.py fallback \
+          python3 -I tools/spike_gate.py fallback \
             --our-lib "$PWD/cpp/build/libchromescreenai.so" \
             --model-dir "${{ steps.fetch-models.outputs.model_dir }}" \
             --image /tmp/spike_pages/script_kore.png \
@@ -258,7 +258,7 @@ jobs:
 
       - name: "Deliverable D: Real per-script file sets (SCREENAI_LOG_READS=1)"
         run: |
-          python3 tools/spike_gate.py filesets \
+          python3 -I tools/spike_gate.py filesets \
             --run-ocr "$PWD/cpp/build/run_ocr" \
             --model-dir "${{ steps.fetch-models.outputs.model_dir }}" \
             --pages-manifest /tmp/spike_pages/manifest.json \
@@ -268,7 +268,7 @@ jobs:
 
       - name: "Deliverable F: Benchmarks (ubuntu-24.04-arm proxy)"
         run: |
-          python3 tools/spike_gate.py bench \
+          python3 -I tools/spike_gate.py bench \
             --spike-bench "$PWD/cpp/build/spike_bench" \
             --model-dir "${{ steps.fetch-models.outputs.model_dir }}" \
             --pages-manifest /tmp/spike_pages/manifest.json \
@@ -356,7 +356,7 @@ jobs:
       - name: "Fallback Gate A on x64 (only if linux-arm64 did not exist on CIPD)"
         if: needs.probe-cipd.outputs.has_linux_arm64 != 'true'
         run: |
-          python3 tools/spike_gate.py gate \
+          python3 -I tools/spike_gate.py gate \
             --orig-lib "${{ steps.fetch-models.outputs.orig_lib }}" \
             --our-lib "$PWD/cpp/build/libchromescreenai.so" \
             --model-dir "${{ steps.fetch-models.outputs.model_dir }}" \
@@ -367,11 +367,11 @@ jobs:
 
       - name: Generate synthetic test pages
         run: |
-          python3 tools/gen_spike_pages.py --out-dir /tmp/spike_pages
+          python3 -I tools/gen_spike_pages.py --out-dir /tmp/spike_pages
 
       - name: "Deliverable F: Benchmarks (ubuntu-latest x64 reference)"
         run: |
-          python3 tools/spike_gate.py bench \
+          python3 -I tools/spike_gate.py bench \
             --spike-bench "$PWD/cpp/build/spike_bench" \
             --model-dir "${{ steps.fetch-models.outputs.model_dir }}" \
             --pages-manifest /tmp/spike_pages/manifest.json \

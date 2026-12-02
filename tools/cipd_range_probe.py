@@ -11,11 +11,17 @@ Uses CIPD's pRPC JSON API (ResolveVersion + GetInstanceURL) and Python stdlib on
 
 Never writes or logs proprietary file contents; outputs derived metadata only.
 """
+import os
+import sys
+
+# Avoid shadowing stdlib modules (e.g. tools/inspect.py vs stdlib inspect) when run without -I.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path = [p for p in sys.path if os.path.abspath(p or ".") != _HERE]
+
 import argparse
 import json
 import re
 import struct
-import sys
 import urllib.error
 import urllib.request
 import zlib

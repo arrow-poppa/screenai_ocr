@@ -9,15 +9,20 @@ Subcommands:
                              cross-check against the multipass config protobuf.
   bench     (Deliverable F): Run spike_bench matrix under /usr/bin/time -v and emit JSON + Markdown.
 """
+import os
+import sys
+
+# Avoid shadowing stdlib modules (e.g. tools/inspect.py vs stdlib inspect) when run without -I.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path = [p for p in sys.path if os.path.abspath(p or ".") != _HERE]
+
 import argparse
 import ctypes
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -348,6 +353,7 @@ def run_worker(lib: str, model_dir: str, images: list[str], edges: bool = True, 
             json.dump(images, f)
         cmd = [
             sys.executable,
+            "-I",
             __file__,
             "_worker",
             "--lib",
@@ -536,6 +542,7 @@ def cmd_fallback(args) -> int:
         p_light = subprocess.run(
             [
                 sys.executable,
+                "-I",
                 __file__,
                 "_fallback_worker",
                 "--lib",
@@ -562,6 +569,7 @@ def cmd_fallback(args) -> int:
         p_full = subprocess.run(
             [
                 sys.executable,
+                "-I",
                 __file__,
                 "_fallback_worker",
                 "--lib",
@@ -587,6 +595,7 @@ def cmd_fallback(args) -> int:
         p_fb = subprocess.run(
             [
                 sys.executable,
+                "-I",
                 __file__,
                 "_fallback_worker",
                 "--lib",
