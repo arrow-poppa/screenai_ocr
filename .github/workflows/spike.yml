@@ -28,7 +28,9 @@ jobs:
     name: "E: CIPD Range Probe & Resolve"
     runs-on: ubuntu-latest
     outputs:
-      amd64_instance: ${{ steps.resolve.outputs.amd64_instance }}
+      linux_pkg: ${{ steps.resolve.outputs.linux_pkg }}
+      linux_instance: ${{ steps.resolve.outputs.linux_instance }}
+      arm64_pkg: ${{ steps.resolve.outputs.arm64_pkg }}
       arm64_instance: ${{ steps.resolve.outputs.arm64_instance }}
       has_linux_arm64: ${{ steps.resolve.outputs.has_linux_arm64 }}
     steps:
@@ -49,26 +51,45 @@ jobs:
           curl -fsSL "https://chrome-infra-packages.appspot.com/client?platform=linux-amd64&version=latest" -o /tmp/cipd
           chmod +x /tmp/cipd
 
-          /tmp/cipd resolve chromium/third_party/screen-ai/linux-amd64 -version latest -json-output /tmp/res_amd64.json
-          AMD64_ID=$(python3 -c 'import json; print(json.load(open("/tmp/res_amd64.json"))["result"]["instance_id"])')
-          echo "Resolved linux-amd64 latest -> $AMD64_ID"
-          echo "amd64_instance=$AMD64_ID" >> "$GITHUB_OUTPUT"
+          echo "Listing chromium/third_party/screen-ai via cipd ls:"
+          /tmp/cipd ls chromium/third_party/screen-ai || true
 
-          if /tmp/cipd resolve chromium/third_party/screen-ai/linux-arm64 -version latest -json-output /tmp/res_arm64.json; then
+          LINUX_PKG=""
+          LINUX_ID=""
+          for cand in chromium/third_party/screen-ai/linux-amd64 chromium/third_party/screen-ai/linux; do
+            if /tmp/cipd resolve "$cand" -version latest -json-output /tmp/res_linux.json; then
+              LINUX_PKG="$cand"
+              LINUX_ID=$(python3 -c 'import json; print(json.load(open("/tmp/res_linux.json"))["result"]["instance_id"])')
+              echo "Resolved $LINUX_PKG latest -> $LINUX_ID"
+              break
+            fi
+          done
+          if [ -z "$LINUX_ID" ]; then
+            echo "ERROR: could not resolve any Linux Screen AI CIPD package" >&2
+            exit 1
+          fi
+          echo "linux_pkg=$LINUX_PKG" >> "$GITHUB_OUTPUT"
+          echo "linux_instance=$LINUX_ID" >> "$GITHUB_OUTPUT"
+
+          ARM64_PKG="chromium/third_party/screen-ai/linux-arm64"
+          ARM64_ID=""
+          if /tmp/cipd resolve "$ARM64_PKG" -version latest -json-output /tmp/res_arm64.json; then
             ARM64_ID=$(python3 -c 'import json; print(json.load(open("/tmp/res_arm64.json"))["result"]["instance_id"])')
-            echo "Resolved linux-arm64 latest -> $ARM64_ID"
+            echo "Resolved $ARM64_PKG latest -> $ARM64_ID"
+            echo "arm64_pkg=$ARM64_PKG" >> "$GITHUB_OUTPUT"
             echo "arm64_instance=$ARM64_ID" >> "$GITHUB_OUTPUT"
             echo "has_linux_arm64=true" >> "$GITHUB_OUTPUT"
           else
-            echo "linux-arm64 package NOT found on CIPD"
+            echo "$ARM64_PKG NOT found on CIPD"
+            echo "arm64_pkg=" >> "$GITHUB_OUTPUT"
             echo "arm64_instance=" >> "$GITHUB_OUTPUT"
             echo "has_linux_arm64=false" >> "$GITHUB_OUTPUT"
           fi
 
           {
             echo "### Resolved CIPD Versions"
-            echo "- \`chromium/third_party/screen-ai/linux-amd64\`: \`$AMD64_ID\`"
-            echo "- \`chromium/third_party/screen-ai/linux-arm64\`: \`${ARM64_ID:-unavailable}\`"
+            echo "- \`$LINUX_PKG\`: \`$LINUX_ID\`"
+            echo "- \`$ARM64_PKG\`: \`${ARM64_ID:-unavailable}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload CIPD probe metadata artifact
@@ -209,11 +230,11 @@ jobs:
           mkdir -p /tmp/screenai_models
 
           if [ "${{ needs.probe-cipd.outputs.has_linux_arm64 }}" = "true" ]; then
-            PKG="chromium/third_party/screen-ai/linux-arm64"
+            PKG="${{ needs.probe-cipd.outputs.arm64_pkg }}"
             VER="${{ needs.probe-cipd.outputs.arm64_instance }}"
           else
-            PKG="chromium/third_party/screen-ai/linux-amd64"
-            VER="${{ needs.probe-cipd.outputs.amd64_instance }}"
+            PKG="${{ needs.probe-cipd.outputs.linux_pkg }}"
+            VER="${{ needs.probe-cipd.outputs.linux_instance }}"
           fi
           echo "Fetching $PKG @ $VER into /tmp/screenai_models"
           printf '%s %s\n' "$PKG" "$VER" | /tmp/cipd export -root /tmp/screenai_models -ensure-file -
@@ -339,14 +360,14 @@ jobs:
             -DTFLITE_BUILD_DIR=/tmp/tflite_prebuilt_x64
           ninja -C cpp/build chromescreenai run_ocr bench_ocr spike_bench
 
-      - name: Fetch ScreenAI linux-amd64 package fresh from CIPD (ephemeral)
+      - name: Fetch ScreenAI Linux package fresh from CIPD (ephemeral)
         id: fetch-models
         run: |
           curl -fsSL "https://chrome-infra-packages.appspot.com/client?platform=linux-amd64&version=latest" -o /tmp/cipd
           chmod +x /tmp/cipd
           rm -rf /tmp/screenai_models
           mkdir -p /tmp/screenai_models
-          printf 'chromium/third_party/screen-ai/linux-amd64 %s\n' "${{ needs.probe-cipd.outputs.amd64_instance }}" \
+          printf '%s %s\n' "${{ needs.probe-cipd.outputs.linux_pkg }}" "${{ needs.probe-cipd.outputs.linux_instance }}" \
             | /tmp/cipd export -root /tmp/screenai_models -ensure-file -
           MODEL_DIR=$(dirname "$(find /tmp/screenai_models -type d -name gocr | head -n 1)")
           ORIG_LIB=$(find /tmp/screenai_models -name 'libchromescreenai.so' | head -n 1 || true)

@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: MPL-2.0
 """Probe CIPD Screen AI packages using HTTP Range requests (no full archive download).
 
-Uses CIPD's pRPC JSON API (ResolveVersion + GetInstanceURL) and Python stdlib only:
-  1. Resolves package versions and signed GCS URLs for linux-amd64 and linux-arm64.
-  2. Verifies HTTP 206 Partial Content Range support.
-  3. Parses ZIP EOCD / ZIP64 EOCD and Central Directory via Range requests.
-  4. Range-fetches one compressed model entry, inflates it in memory, and verifies CRC32.
-  5. Compares model files (everything except .so and .cipdpkg/) across platforms.
+Uses CIPD's pRPC JSON API (ListPrefix + ResolveVersion + GetInstanceURL) and Python stdlib only:
+  1. Lists available packages under chromium/third_party/screen-ai.
+  2. Resolves package versions and signed GCS URLs for requested + discovered platforms.
+  3. Verifies HTTP 206 Partial Content Range support.
+  4. Parses ZIP EOCD / ZIP64 EOCD and Central Directory via Range requests.
+  5. Range-fetches one compressed model entry, inflates it in memory, and verifies CRC32.
+  6. Compares model files (everything except native binaries and .cipdpkg/) across platforms.
 
 Never writes or logs proprietary file contents; outputs derived metadata only.
 """
@@ -49,6 +50,18 @@ def prpc_call(method: str, payload: dict) -> dict:
     if text.startswith(")]}'"):
         text = text.split("\n", 1)[1] if "\n" in text else text[4:]
     return json.loads(text)
+
+
+def list_prefix(prefix: str) -> tuple[list[str], str | None]:
+    try:
+        resp = prpc_call("ListPrefix", {"prefix": prefix, "recursive": True})
+        pkgs = sorted(resp.get("packages", []))
+        return pkgs, None
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace")[:500]
+        return [], f"ListPrefix HTTP {e.code}: {err_body}"
+    except Exception as e:
+        return [], f"ListPrefix error: {e}"
 
 
 def range_get(url: str, start: int, end: int) -> tuple[int, bytes, dict]:
@@ -106,7 +119,6 @@ def parse_central_directory(cd_bytes: bytes) -> list[dict]:
         name = cd_bytes[name_start:extra_start].decode("utf-8", errors="replace")
         extra = cd_bytes[extra_start:comment_start]
 
-        # Handle ZIP64 extra field (header ID 0x0001) if any 32-bit field is saturated.
         if comp_size == 0xFFFFFFFF or uncomp_size == 0xFFFFFFFF or lho == 0xFFFFFFFF:
             ep = 0
             while ep + 4 <= len(extra):
@@ -144,10 +156,9 @@ def parse_central_directory(cd_bytes: bytes) -> list[dict]:
     return entries
 
 
-def probe_platform(platform: str, version: str) -> dict:
-    package = f"{PACKAGE_PREFIX}/{platform}"
+def probe_package(package: str, label: str, version: str) -> dict:
     result = {
-        "platform": platform,
+        "platform": label,
         "package": package,
         "requested_version": version,
         "exists": False,
@@ -155,7 +166,7 @@ def probe_platform(platform: str, version: str) -> dict:
     try:
         resolved = prpc_call("ResolveVersion", {"package": package, "version": version})
     except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="replace")[:500]
+        err_body = e.read().decode("utf-8", errors="replace").strip()[:500]
         result["error"] = f"ResolveVersion HTTP {e.code}: {err_body}"
         return result
 
@@ -189,7 +200,6 @@ def probe_platform(platform: str, version: str) -> dict:
         result["error"] = f"Tail Range request returned {st_tail}"
         return result
 
-    # Locate EOCD from end of tail.
     eocd_pos = -1
     search_end = len(tail)
     while True:
@@ -289,11 +299,7 @@ def probe_platform(platform: str, version: str) -> dict:
         "crc_match": actual_crc == chosen["crc32_int"] and actual_len == chosen["uncompressed_size"],
     }
 
-    # Strip internal integer CRC from serialized entry list.
-    result["entries"] = [
-        {k: v for k, v in e.items() if k != "crc32_int"}
-        for e in entries
-    ]
+    result["entries"] = [{k: v for k, v in e.items() if k != "crc32_int"} for e in entries]
     return result
 
 
@@ -307,7 +313,12 @@ def classify_entry(path: str) -> str:
 
 def compare_platforms(a: dict, b: dict) -> dict:
     if not (a.get("exists") and b.get("exists") and "entries" in a and "entries" in b):
-        return {"comparable": False, "reason": "One or both platforms unavailable or failed probing"}
+        return {
+            "comparable": False,
+            "platform_a": a.get("platform"),
+            "platform_b": b.get("platform"),
+            "reason": "One or both platforms unavailable or failed probing",
+        }
 
     def model_map(res: dict) -> dict:
         return {
@@ -347,7 +358,14 @@ def compare_platforms(a: dict, b: dict) -> dict:
 
 def render_markdown(report: dict) -> str:
     lines = ["## Deliverable E — CIPD Per-File Range Download Feasibility", ""]
-    lines.append("| Platform | Exists | Instance SHA-256 | Archive Size | HTTP 206 | ZIP64 | Entries | Range Inflate + CRC32 |")
+    disc = report.get("discovered_packages", [])
+    if disc:
+        lines.append(f"**Discovered CIPD packages under `{PACKAGE_PREFIX}`:** " + ", ".join(f"`{p}`" for p in disc))
+    else:
+        lines.append(f"**Discovered CIPD packages under `{PACKAGE_PREFIX}`:** none ({report.get('list_prefix_error', 'empty')})")
+    lines.append("")
+
+    lines.append("| Package | Exists | Instance SHA-256 | Archive Size | HTTP 206 | ZIP64 | Entries | Range Inflate + CRC32 |")
     lines.append("|---|---|---|---:|---|---|---:|---|")
     for p in report["platforms"]:
         if not p.get("exists"):
@@ -367,20 +385,24 @@ def render_markdown(report: dict) -> str:
         )
     lines.append("")
 
-    cmp_res = report.get("parity", {})
-    if cmp_res.get("comparable"):
-        lines.append(
-            f"**Cross-platform model parity (`{cmp_res['platform_a']}` vs `{cmp_res['platform_b']}`):** "
-            f"**{'BYTE-IDENTICAL' if cmp_res['all_models_byte_identical'] else 'DIFFERS'}** "
-            f"({cmp_res['identical_count']}/{cmp_res['model_files_a']} model files match CRC32 + size; "
-            f"only_a={len(cmp_res['only_in_a'])}, only_b={len(cmp_res['only_in_b'])}, "
-            f"mismatched={len(cmp_res['mismatched'])})"
-        )
-    else:
-        lines.append(f"**Cross-platform model parity:** N/A ({cmp_res.get('reason', 'unknown')})")
-    lines.append("")
+    parities = report.get("parities", [])
+    if parities:
+        lines.append("### Cross-Platform Model Parity (excluding native `.so`/`.dll`/`.dylib` and `.cipdpkg/`)")
+        lines.append("")
+        lines.append("| Pair | Result | Matching Model Files | Only A | Only B | Mismatched |")
+        lines.append("|---|---|---:|---:|---:|---:|")
+        for c in parities:
+            if not c.get("comparable"):
+                lines.append(f"| `{c['platform_a']}` vs `{c['platform_b']}` | N/A | — | — | — | {c.get('reason')} |")
+            else:
+                verdict = "BYTE-IDENTICAL" if c["all_models_byte_identical"] else "DIFFERS"
+                lines.append(
+                    f"| `{c['platform_a']}` vs `{c['platform_b']}` | **{verdict}** | "
+                    f"{c['identical_count']}/{c['model_files_a']} | {len(c['only_in_a'])} | "
+                    f"{len(c['only_in_b'])} | {len(c['mismatched'])} |"
+                )
+        lines.append("")
 
-    # List central directory entries for the first available platform (compact table).
     for p in report["platforms"]:
         if p.get("exists") and "entries" in p:
             lines.append(f"<details><summary>Central Directory ({p['platform']}: {len(p['entries'])} entries)</summary>")
@@ -408,9 +430,44 @@ def main() -> int:
     ap.add_argument("--md-out", help="Optional path to write Markdown summary report")
     args = ap.parse_args()
 
-    results = [probe_platform(p, args.version) for p in args.platforms]
-    parity = compare_platforms(results[0], results[1]) if len(results) >= 2 else {"comparable": False}
-    report = {"platforms": results, "parity": parity}
+    discovered, list_err = list_prefix(PACKAGE_PREFIX)
+    # Build ordered list of (package_path, label) to probe: requested first, then discovered, plus known fallbacks.
+    seen = set()
+    targets: list[tuple[str, str]] = []
+
+    def add_target(pkg: str, label: str):
+        if pkg not in seen:
+            seen.add(pkg)
+            targets.append((pkg, label))
+
+    for plat in args.platforms:
+        add_target(f"{PACKAGE_PREFIX}/{plat}", plat)
+    for pkg in discovered:
+        label = pkg[len(PACKAGE_PREFIX) + 1 :] if pkg.startswith(PACKAGE_PREFIX + "/") else pkg
+        add_target(pkg, label)
+    for fallback in ("linux", "mac-arm64", "mac-amd64", "windows-amd64"):
+        add_target(f"{PACKAGE_PREFIX}/{fallback}", fallback)
+
+    results = [probe_package(pkg, label, args.version) for pkg, label in targets]
+    by_label = {r["platform"]: r for r in results}
+    existing = [r for r in results if r.get("exists") and not r.get("error")]
+
+    parities = []
+    # Always compare the originally requested pair first if both exist; otherwise compare primary linux vs all other existing platforms.
+    if len(args.platforms) >= 2 and all(by_label.get(p, {}).get("exists") for p in args.platforms[:2]):
+        parities.append(compare_platforms(by_label[args.platforms[0]], by_label[args.platforms[1]]))
+    elif len(existing) >= 2:
+        anchor = next((r for r in existing if "linux" in r["platform"]), existing[0])
+        for other in existing:
+            if other["platform"] != anchor["platform"]:
+                parities.append(compare_platforms(anchor, other))
+
+    report = {
+        "discovered_packages": discovered,
+        "list_prefix_error": list_err,
+        "platforms": results,
+        "parities": parities,
+    }
 
     md = render_markdown(report)
     print(md)
@@ -422,10 +479,8 @@ def main() -> int:
         with open(args.md_out, "w", encoding="utf-8") as f:
             f.write(md + "\n")
 
-    # Succeed if at least one platform succeeded and every existing platform passed 206 + CRC32 verification.
-    existing = [r for r in results if r.get("exists")]
     if not existing:
-        print("ERROR: no CIPD platforms could be resolved", file=sys.stderr)
+        print("ERROR: no CIPD packages could be resolved under " + PACKAGE_PREFIX, file=sys.stderr)
         return 1
     for r in existing:
         if r.get("error") or not r.get("single_entry_check", {}).get("crc_match"):
