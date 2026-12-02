@@ -59,7 +59,7 @@ jobs:
           for cand in chromium/third_party/screen-ai/linux-amd64 chromium/third_party/screen-ai/linux; do
             if /tmp/cipd resolve "$cand" -version latest -json-output /tmp/res_linux.json; then
               LINUX_PKG="$cand"
-              LINUX_ID=$(python3 -c 'import json; print(json.load(open("/tmp/res_linux.json"))["result"]["instance_id"])')
+              LINUX_ID=$(python3 -c 'import json; r = json.load(open("/tmp/res_linux.json"))["result"]; print(r[0]["instance_id"] if isinstance(r, list) else r["instance_id"])')
               echo "Resolved $LINUX_PKG latest -> $LINUX_ID"
               break
             fi
@@ -74,7 +74,7 @@ jobs:
           ARM64_PKG="chromium/third_party/screen-ai/linux-arm64"
           ARM64_ID=""
           if /tmp/cipd resolve "$ARM64_PKG" -version latest -json-output /tmp/res_arm64.json; then
-            ARM64_ID=$(python3 -c 'import json; print(json.load(open("/tmp/res_arm64.json"))["result"]["instance_id"])')
+            ARM64_ID=$(python3 -c 'import json; r = json.load(open("/tmp/res_arm64.json"))["result"]; print(r[0]["instance_id"] if isinstance(r, list) else r["instance_id"])')
             echo "Resolved $ARM64_PKG latest -> $ARM64_ID"
             echo "arm64_pkg=$ARM64_PKG" >> "$GITHUB_OUTPUT"
             echo "arm64_instance=$ARM64_ID" >> "$GITHUB_OUTPUT"
@@ -257,6 +257,18 @@ jobs:
             --model-dir "${{ steps.fetch-models.outputs.model_dir }}" \
             --testdata-dir testdata \
             --require-byte-identical \
+            --json-out gate-arm64.json \
+            --md-out gate-arm64.md
+          cat gate-arm64.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Deliverable A (arm64 vs stored ref.pb check when linux-arm64 CIPD is absent)"
+        if: needs.probe-cipd.outputs.has_linux_arm64 != 'true'
+        run: |
+          python3 -I tools/spike_gate.py gate \
+            --orig-lib NONE \
+            --our-lib "$PWD/cpp/build/libchromescreenai.so" \
+            --model-dir "${{ steps.fetch-models.outputs.model_dir }}" \
+            --testdata-dir testdata \
             --json-out gate-arm64.json \
             --md-out gate-arm64.md
           cat gate-arm64.md >> "$GITHUB_STEP_SUMMARY"

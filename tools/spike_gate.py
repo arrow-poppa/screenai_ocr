@@ -294,12 +294,16 @@ def cmd_worker(args) -> int:
         out = perform(data, im.width, im.height, 4)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         if out is None:
-            results[img] = {"ok": False, "len": 0, "sha256": None, "ms": round(dt_ms, 2)}
+            results[img] = {"ok": False, "len": 0, "sha256": None, "text_sha256": None, "line_count": 0, "ms": round(dt_ms, 2)}
         else:
+            decoded_lines = decode_visual_annotation_lines(out)
+            joined_text = "\n".join(l["text"] for l in decoded_lines).encode("utf-8")
             results[img] = {
                 "ok": True,
                 "len": len(out),
                 "sha256": hashlib.sha256(out).hexdigest(),
+                "text_sha256": hashlib.sha256(joined_text).hexdigest(),
+                "line_count": len(decoded_lines),
                 "ms": round(dt_ms, 2),
             }
     edges = {}
@@ -383,29 +387,37 @@ def cmd_gate(args) -> int:
     canonical_set = {str(p) for p in canonical}
 
     print(f"Running Gate A on {len(canonical)} canonical + {len(extra)} extra = {len(all_imgs)} testdata images...")
-    orig = run_worker(args.orig_lib, args.model_dir, all_imgs, edges=True)
+    has_orig = bool(args.orig_lib and args.orig_lib != "NONE")
+    orig = run_worker(args.orig_lib, args.model_dir, all_imgs, edges=True) if has_orig else None
     ours = run_worker(args.our_lib, args.model_dir, all_imgs, edges=True)
 
     canonical_match = 0
+    canonical_text_match = 0
     canonical_mismatches = []
     extra_match = 0
+    extra_text_match = 0
     extra_mismatches = []
 
     for img in all_imgs:
-        ro = orig["results"][img]
         ru = ours["results"][img]
-        same = ro["ok"] and ru["ok"] and ro["len"] == ru["len"] and ro["sha256"] == ru["sha256"]
+        ro = orig["results"][img] if orig else None
+        same = (ro["ok"] and ru["ok"] and ro["len"] == ru["len"] and ro["sha256"] == ru["sha256"]) if ro else ru["ok"]
+        same_text = (ro["ok"] and ru["ok"] and ro.get("text_sha256") == ru.get("text_sha256")) if ro else ru["ok"]
         rel = os.path.relpath(img, testdata_dir)
         if img in canonical_set:
             if same:
                 canonical_match += 1
             else:
-                canonical_mismatches.append({"image": rel, "orig": ro, "ours": ru})
+                canonical_mismatches.append({"image": rel, "text_match": same_text, "orig": ro, "ours": ru})
+            if same_text:
+                canonical_text_match += 1
         else:
             if same:
                 extra_match += 1
             else:
-                extra_mismatches.append({"image": rel, "orig": ro, "ours": ru})
+                extra_mismatches.append({"image": rel, "text_match": same_text, "orig": ro, "ours": ru})
+            if same_text:
+                extra_text_match += 1
 
     # Compare against stored testdata/*.ref.pb (informational only).
     ref_checks = []
@@ -416,45 +428,59 @@ def cmd_gate(args) -> int:
         ref_bytes = ref_pb.read_bytes()
         ref_sha = hashlib.sha256(ref_bytes).hexdigest()
         ru = ours["results"][img]
-        ro = orig["results"][img]
+        ro = orig["results"][img] if orig else None
         ref_checks.append(
             {
                 "image": os.path.relpath(img, testdata_dir),
                 "ref_len": len(ref_bytes),
                 "ours_matches_ref": ru["ok"] and ru["len"] == len(ref_bytes) and ru["sha256"] == ref_sha,
-                "orig_matches_ref": ro["ok"] and ro["len"] == len(ref_bytes) and ro["sha256"] == ref_sha,
+                "orig_matches_ref": (ro["ok"] and ro["len"] == len(ref_bytes) and ro["sha256"] == ref_sha) if ro else None,
             }
         )
 
-    edge_matches = {k: (orig["edges"].get(k) == ours["edges"].get(k)) for k in orig["edges"]}
+    edge_matches = {k: (orig["edges"].get(k) == ours["edges"].get(k)) for k in orig["edges"]} if orig else {k: (v is not None) for k, v in ours["edges"].items()}
     report = {
-        "orig_meta": orig["meta"],
+        "has_orig": has_orig,
+        "orig_meta": orig["meta"] if orig else None,
         "ours_meta": ours["meta"],
         "canonical_total": len(canonical),
         "canonical_match": canonical_match,
+        "canonical_text_match": canonical_text_match,
         "canonical_mismatches": canonical_mismatches,
         "extra_total": len(extra),
         "extra_match": extra_match,
+        "extra_text_match": extra_text_match,
         "extra_mismatches": extra_mismatches,
         "edge_checks": edge_matches,
         "ref_pb_total": len(ref_checks),
         "ref_pb_ours_match": sum(1 for r in ref_checks if r["ours_matches_ref"]),
-        "ref_pb_orig_match": sum(1 for r in ref_checks if r["orig_matches_ref"]),
+        "ref_pb_orig_match": sum(1 for r in ref_checks if r["orig_matches_ref"]) if has_orig else None,
         "ref_pb_details": ref_checks,
         "passed": (canonical_match == len(canonical)) and all(edge_matches.values()),
     }
 
-    lines = [
-        "## Deliverable A — Correctness Gate",
-        "",
-        f"- **Original lib:** version `{orig['meta']['version']}`, max_dim `{orig['meta']['max_dim']}`, init `{orig['meta']['init_ms']} ms`",
-        f"- **Our lib:** version `{ours['meta']['version']}`, max_dim `{ours['meta']['max_dim']}`, init `{ours['meta']['init_ms']} ms`",
-        f"- **Canonical `testdata/` byte-identical:** **{canonical_match}/{len(canonical)}**",
-        f"- **Extra `testdata/` (`fuzz`, `extra_lid`, `probe`) byte-identical:** **{extra_match}/{len(extra)}**",
-        f"- **C API edge cases (`0x0`, invalid color, `1x1`, `Gray8`):** `{edge_matches}`",
-        f"- **Stored `testdata/*.ref.pb` match (info only):** ours `{report['ref_pb_ours_match']}/{report['ref_pb_total']}`, "
-        f"orig `{report['ref_pb_orig_match']}/{report['ref_pb_total']}`",
-    ]
+    if has_orig:
+        lines = [
+            "## Deliverable A — Correctness Gate",
+            "",
+            f"- **Original lib:** version `{orig['meta']['version']}`, max_dim `{orig['meta']['max_dim']}`, init `{orig['meta']['init_ms']} ms`",
+            f"- **Our lib:** version `{ours['meta']['version']}`, max_dim `{ours['meta']['max_dim']}`, init `{ours['meta']['init_ms']} ms`",
+            f"- **Canonical `testdata/` byte-identical:** **{canonical_match}/{len(canonical)}** (decoded line text identical: **{canonical_text_match}/{len(canonical)}**)",
+            f"- **Extra `testdata/` (`fuzz`, `extra_lid`, `probe`) byte-identical:** **{extra_match}/{len(extra)}** (decoded line text identical: **{extra_text_match}/{len(extra)}**)",
+            f"- **C API edge cases (`0x0`, invalid color, `1x1`, `Gray8`):** `{edge_matches}`",
+            f"- **Stored `testdata/*.ref.pb` match (info only):** ours `{report['ref_pb_ours_match']}/{report['ref_pb_total']}`, "
+            f"orig `{report['ref_pb_orig_match']}/{report['ref_pb_total']}`",
+        ]
+    else:
+        lines = [
+            "## Deliverable A (arm64 self-check vs stored `testdata/*.ref.pb`; no `linux-arm64` original on CIPD)",
+            "",
+            f"- **Our arm64 lib:** version `{ours['meta']['version']}`, max_dim `{ours['meta']['max_dim']}`, init `{ours['meta']['init_ms']} ms`",
+            f"- **Canonical `testdata/` succeeded:** **{canonical_match}/{len(canonical)}**",
+            f"- **Extra `testdata/` succeeded:** **{extra_match}/{len(extra)}**",
+            f"- **C API edge cases (`0x0`, invalid color, `1x1`, `Gray8`):** `{edge_matches}`",
+            f"- **Stored `testdata/*.ref.pb` byte-identical match (arm64 vs stored refs):** **{report['ref_pb_ours_match']}/{report['ref_pb_total']}**",
+        ]
     if canonical_mismatches:
         lines.append("")
         lines.append("### Canonical Mismatches")

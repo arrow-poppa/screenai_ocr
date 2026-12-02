@@ -341,6 +341,10 @@ def compare_platforms(a: dict, b: dict) -> dict:
                     b["platform"]: {"crc32": mb[p][0], "uncompressed_size": mb[p][1]},
                 }
             )
+    ocr_mismatched = [
+        m for m in mismatched if m["path"].startswith(("resources/gocr/", "resources/aksara/"))
+    ]
+    ocr_total = sum(1 for p in ma if p.startswith(("resources/gocr/", "resources/aksara/")))
     identical = len(common) - len(mismatched)
     return {
         "comparable": True,
@@ -353,6 +357,9 @@ def compare_platforms(a: dict, b: dict) -> dict:
         "only_in_b": only_b,
         "mismatched": mismatched,
         "all_models_byte_identical": (not only_a and not only_b and not mismatched and identical > 0),
+        "ocr_files_total": ocr_total,
+        "ocr_files_mismatched": len(ocr_mismatched),
+        "ocr_models_byte_identical": (len(ocr_mismatched) == 0 and ocr_total > 0 and not only_a and not only_b),
     }
 
 
@@ -389,18 +396,16 @@ def render_markdown(report: dict) -> str:
     if parities:
         lines.append("### Cross-Platform Model Parity (excluding native `.so`/`.dll`/`.dylib` and `.cipdpkg/`)")
         lines.append("")
-        lines.append("| Pair | Result | Matching Model Files | Only A | Only B | Mismatched |")
-        lines.append("|---|---|---:|---:|---:|---:|")
+        lines.append("| Pair | All Non-Binary Files | OCR Model/Config Files (`gocr/` + `aksara/`) | Mismatched Paths |")
+        lines.append("|---|---|---|---|")
         for c in parities:
             if not c.get("comparable"):
-                lines.append(f"| `{c['platform_a']}` vs `{c['platform_b']}` | N/A | — | — | — | {c.get('reason')} |")
+                lines.append(f"| `{c['platform_a']}` vs `{c['platform_b']}` | N/A | N/A | {c.get('reason')} |")
             else:
-                verdict = "BYTE-IDENTICAL" if c["all_models_byte_identical"] else "DIFFERS"
-                lines.append(
-                    f"| `{c['platform_a']}` vs `{c['platform_b']}` | **{verdict}** | "
-                    f"{c['identical_count']}/{c['model_files_a']} | {len(c['only_in_a'])} | "
-                    f"{len(c['only_in_b'])} | {len(c['mismatched'])} |"
-                )
+                all_v = f"**{'IDENTICAL' if c['all_models_byte_identical'] else 'DIFFERS'}** ({c['identical_count']}/{c['model_files_a']})"
+                ocr_v = f"**{'BYTE-IDENTICAL' if c['ocr_models_byte_identical'] else 'DIFFERS'}** ({c['ocr_files_total'] - c['ocr_files_mismatched']}/{c['ocr_files_total']})"
+                mm = ", ".join(f"`{m['path']}`" for m in c["mismatched"]) or "—"
+                lines.append(f"| `{c['platform_a']}` vs `{c['platform_b']}` | {all_v} | {ocr_v} | {mm} |")
         lines.append("")
 
     for p in report["platforms"]:
