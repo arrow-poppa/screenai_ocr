@@ -54,12 +54,27 @@ jobs:
           echo "Listing chromium/third_party/screen-ai via cipd ls:"
           /tmp/cipd ls chromium/third_party/screen-ai || true
 
+          parse_cipd_id() {
+            python3 - "$1" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1]))["result"]
+          if isinstance(r, dict):
+              if "instance_id" in r:
+                  print(r["instance_id"])
+              else:
+                  first_list = next(iter(r.values()))
+                  print(first_list[0]["instance_id"])
+          else:
+              print(r[0]["instance_id"])
+          PY
+          }
+
           LINUX_PKG=""
           LINUX_ID=""
           for cand in chromium/third_party/screen-ai/linux-amd64 chromium/third_party/screen-ai/linux; do
             if /tmp/cipd resolve "$cand" -version latest -json-output /tmp/res_linux.json; then
               LINUX_PKG="$cand"
-              LINUX_ID=$(python3 -c 'import json; r = json.load(open("/tmp/res_linux.json"))["result"]; print(r[0]["instance_id"] if isinstance(r, list) else r["instance_id"])')
+              LINUX_ID=$(parse_cipd_id /tmp/res_linux.json)
               echo "Resolved $LINUX_PKG latest -> $LINUX_ID"
               break
             fi
@@ -74,7 +89,7 @@ jobs:
           ARM64_PKG="chromium/third_party/screen-ai/linux-arm64"
           ARM64_ID=""
           if /tmp/cipd resolve "$ARM64_PKG" -version latest -json-output /tmp/res_arm64.json; then
-            ARM64_ID=$(python3 -c 'import json; r = json.load(open("/tmp/res_arm64.json"))["result"]; print(r[0]["instance_id"] if isinstance(r, list) else r["instance_id"])')
+            ARM64_ID=$(parse_cipd_id /tmp/res_arm64.json)
             echo "Resolved $ARM64_PKG latest -> $ARM64_ID"
             echo "arm64_pkg=$ARM64_PKG" >> "$GITHUB_OUTPUT"
             echo "arm64_instance=$ARM64_ID" >> "$GITHUB_OUTPUT"
