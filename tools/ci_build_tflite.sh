@@ -52,6 +52,7 @@ CMAKE_ARGS=(
   -DCMAKE_POSITION_INDEPENDENT_CODE=ON
   -DCMAKE_C_FLAGS="-ffp-contract=off"
   -DCMAKE_CXX_FLAGS="-ffp-contract=off"
+  -DTENSORFLOW_SOURCE_DIR="$TF_SRC_DIR"
   -DTFLITE_ENABLE_XNNPACK=ON
   "-DFETCHCONTENT_SOURCE_DIR_XNNPACK=$WORK/xnnpack"
   "-DCPUINFO_SOURCE_DIR=$WORK/cpuinfo"
@@ -71,11 +72,24 @@ case "$TARGET" in
       echo "ERROR: valid NDK_DIR required for android-arm64-v8a" >&2
       exit 1
     fi
+    # Cross-compiling TFLite requires a host flatc binary matching TF 2.21.0's flatbuffers version.
+    FLATC_TAG=$(sed -n 's/.*GIT_TAG[[:space:]]\+\([^[:space:]]\+\).*/\1/p' \
+      "$TF_SRC_DIR/tensorflow/lite/tools/cmake/modules/flatbuffers.cmake" | head -n 1)
+    FLATC_TAG="${FLATC_TAG:-v25.9.23}"
+    fetch_tarball "https://github.com/google/flatbuffers/archive/refs/tags/${FLATC_TAG}.tar.gz" "$WORK/flatbuffers-host"
+    cmake -S "$WORK/flatbuffers-host" -B "$WORK/flatc-host-build" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DFLATBUFFERS_BUILD_TESTS=OFF \
+      -DFLATBUFFERS_BUILD_FLATLIB=OFF \
+      -DFLATBUFFERS_BUILD_FLATHASH=OFF
+    ninja -C "$WORK/flatc-host-build" flatc
     CMAKE_ARGS+=(
       "-DCMAKE_TOOLCHAIN_FILE=$NDK_DIR/build/cmake/android.toolchain.cmake"
       -DANDROID_ABI=arm64-v8a
       -DANDROID_PLATFORM=android-26
       -DANDROID_STL=c++_static
+      -DTFLITE_ENABLE_NNAPI=OFF
+      "-DTFLITE_HOST_TOOLS_DIR=$WORK/flatc-host-build"
     )
     ;;
   *)
