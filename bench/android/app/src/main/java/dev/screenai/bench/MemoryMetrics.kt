@@ -30,6 +30,7 @@ data class CpuTopology(
     val maxFreqKhzPerCore: List<Long?>,
     val capacityPerCore: List<Long?>,
     val cpuPartPerCore: List<String?>,
+    val autoHalfCores: Int,
     val perfCoreCount: Int,
     val usedFreqFallback: Boolean,
     val capacityRuleCount: Int?,
@@ -43,7 +44,7 @@ data class CpuTopology(
         }
         val freqSrc = if (usedFreqFallback) "fallback" else "cpufreq>=85%"
         val capStr = capacityRuleCount?.toString() ?: "n/a"
-        return "cores=$totalCores, freqRule=$perfCoreCount ($freqSrc), capacityRule=$capStr (cpu_capacity>=85%) [$perCore]"
+        return "cores=$totalCores, auto(half)=$autoHalfCores, freqRule=$perfCoreCount ($freqSrc), capacityRule=$capStr (cpu_capacity>=85%) [$perCore]"
     }
 }
 
@@ -115,11 +116,14 @@ object MemoryMetrics {
             null
         }
 
+        val autoHalf = (total / 2).coerceIn(1, 4)
+
         return CpuTopology(
             totalCores = total,
             maxFreqKhzPerCore = freqs,
             capacityPerCore = caps,
             cpuPartPerCore = parts,
+            autoHalfCores = autoHalf,
             perfCoreCount = freqRule,
             usedFreqFallback = usedFallback,
             capacityRuleCount = capRule,

@@ -205,12 +205,15 @@ class LodeBenchEngine(private val context: Context) {
         return initialized
     }
 
-    fun recognize(bitmap: Bitmap): List<String> {
-        if (!initialized) return emptyList()
+    fun recognize(bitmap: Bitmap): List<String> = recognizeWithDiag(bitmap).lines
+
+    fun recognizeWithDiag(bitmap: Bitmap): LodeParseResult {
+        val empty = LodeParseResult(emptyList(), mapOf(0 to 0, 2 to 0, 3 to 0, 4 to 0))
+        if (!initialized) return empty
         val req = byteArrayOf(0x60, 0x0E, 0x72, 0x00)
-        val response = nativeApi.sendRequest(req, bitmap) ?: return emptyList()
-        if (response.isEmpty()) return emptyList()
-        return LodeResponseParser.parseLines(response)
+        val response = nativeApi.sendRequest(req, bitmap) ?: return empty
+        if (response.isEmpty()) return empty
+        return LodeResponseParser.parseWithDiag(response)
     }
 
     fun destroyAndPurge(): Int {

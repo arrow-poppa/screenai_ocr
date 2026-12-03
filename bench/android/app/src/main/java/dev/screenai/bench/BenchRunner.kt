@@ -100,6 +100,15 @@ data class EngineSwitchStep(
     val pssAfterPurge: MemSample,
 )
 
+data class LodePageDiag(
+    val lang: String,
+    val file: String,
+    val dirCounts: Map<Int, Int>,
+    val lineCount: Int,
+    val hypSnippet: String,
+    val gtSnippet: String,
+)
+
 data class IsolationResult(
     val mainBefore: MemSample,
     val mainDuring: MemSample,
@@ -161,7 +170,7 @@ object BenchRunner {
         onProgress: (String) -> Unit,
     ): String {
         val device = MemoryMetrics.deviceSummary(context)
-        val perfCores = device.cpu.perfCoreCount
+        val autoThreads = device.cpu.autoHalfCores
         val modelManifest = CipdRangeDownloader.loadManifest(context)
         val modelDir = CipdRangeDownloader.modelsDir(context).absolutePath
         val installed = CipdRangeDownloader.installedScripts(context)
@@ -180,19 +189,18 @@ object BenchRunner {
         val libVer = ScreenAiNative.nativeGetVersion()
         val appStartMem = MemoryMetrics.sampleSelf()
 
-        // 1. Separate correctness hash pass (not counted in Engine Comparison memory)
+        // =========================================================================
+        // 1. ALL ScreenAI measurements FIRST (before ML Kit / Paddle / LODE touch process RAM)
+        // =========================================================================
         val correctnessPages = euroAll + if ("Jpan" in installed) jaPages else emptyList()
         onProgress("Checking linux-arm64 hash parity on ${correctnessPages.size} pages...")
         val (macMatches, linuxMatches) = runCorrectnessPass(context, modelDir, installed, correctnessPages)
 
-        // 2. Fair Engine Comparison on European pages only, with continuous 50 ms PSS sampler:
-        //    (a) Production ScreenAI row: auto perfCores (t=p=perfCores), scoped allowlist
-        onProgress("Running ScreenAI (auto ${perfCores}t/${perfCores}p shared, scoped) on ${euroAll.size} European pages...")
-        val (saScopedRow, scopedPeakByScriptMb) = runScreenAiEuroScoped(context, modelDir, perfCores, euroAll, onProgress)
+        onProgress("Running ScreenAI (auto half cores=${autoThreads}t/${autoThreads}p shared, scoped) on ${euroAll.size} European pages...")
+        val (saScopedRow, scopedPeakByScriptMb) = runScreenAiEuroScoped(context, modelDir, autoThreads, euroAll, onProgress)
 
-        //    (b) Reference ScreenAI row: all downloaded scripts enabled on euro pages only
         onProgress("Running ScreenAI (all scripts enabled) on ${euroAll.size} European pages...")
-        val saAllEnabledRow = runScreenAiEuroAllEnabled(context, modelDir, perfCores, euroAll, onProgress)
+        val saAllEnabledRow = runScreenAiEuroAllEnabled(context, modelDir, autoThreads, euroAll, onProgress)
 
         val allowlistCompare = AllowlistCompareResult(
             allEnabledPeakPssMb = saAllEnabledRow.pssPeak.pssMb(),
@@ -203,48 +211,8 @@ object BenchRunner {
             installedCount = installed.size,
         )
 
-        // 3. Official ML Kit (Latin) on the exact same European pages (50 ms sampler)
-        onProgress("Running official ML Kit (Latin) on ${euroAll.size} European pages...")
-        val mlKitRow = runMlKitBench(context, euroAll, onProgress)
-
-        // 4. Paddle ONNX (3t AND auto perfCores) + DSM-style hybrid (if Paddle models downloaded)
-        val paddleRows = ArrayList<EngineCompareRow>()
-        var dsmRow: EngineCompareRow? = null
-        if (paddleReady) {
-            onProgress("Running Paddle ONNX (3t) on ${euroAll.size} European pages...")
-            paddleRows.add(runPaddleBench(context, 3, "Paddle ONNX (3t)", euroAll, onProgress))
-            onProgress("Running Paddle ONNX (auto ${perfCores}t) on ${euroAll.size} European pages...")
-            paddleRows.add(runPaddleBench(context, perfCores, "Paddle ONNX (auto ${perfCores}t)", euroAll, onProgress))
-            onProgress("Running DSM-style (ML Kit Latn + Paddle 3t Cyrl/Grek)...")
-            dsmRow = runDsmStyleBench(context, euroLatn, euroCyrl + euroGrek, onProgress)
-        }
-
-        // 5. Optional LODE (if user imported models.zip via SAF) on the exact same European pages
-        val lodeRow = if (LodeBenchEngine(context).isInstalled()) {
-            onProgress("Running imported LODE on ${euroAll.size} European pages...")
-            runLodeBench(context, euroAll, onProgress)
-        } else {
-            null
-        }
-
-        // 6. Engine-switch test ("does the old engine leave RAM?"): ScreenAI -> ML Kit -> Paddle -> ScreenAI
-        val switchPages = euroLatn.take(2)
-        val switchCloseAll = if (paddleReady && switchPages.size >= 2) {
-            onProgress("Running Engine-Switch test (close all + purge)...")
-            runEngineSwitchTest(context, modelDir, perfCores, switchPages, keepMlKitOpen = false)
-        } else {
-            emptyList()
-        }
-        val switchKeepMlKit = if (paddleReady && switchPages.size >= 2) {
-            onProgress("Running Engine-Switch test (ML Kit kept open/cached)...")
-            runEngineSwitchTest(context, modelDir, perfCores, switchPages, keepMlKitOpen = true)
-        } else {
-            emptyList()
-        }
-
-        // 7. Primary Latin benchmark matrix (auto + 4/3/2/1 + baseline + REC_BATCH configs)
         val latinConfigs = mutableListOf(
-            BenchConfig("auto (freq=${perfCores}t/${perfCores}p) shared=on batch=8", perfCores, perfCores, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
+            BenchConfig("auto (half cores=${autoThreads}t/${autoThreads}p) shared=on batch=8", autoThreads, autoThreads, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
             BenchConfig("4t/4p shared=on batch=8", 4, 4, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
             BenchConfig("3t/3p shared=on batch=8", 3, 3, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
             BenchConfig("2t/2p shared=on batch=8", 2, 2, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
@@ -263,7 +231,6 @@ object BenchRunner {
             latinResults.add(runSingleConfig(context, modelDir, cfg, euroLatn, onProgress))
         }
 
-        // 8. Optional Japanese light=off vs light=on (only if Jpan pack is downloaded)
         val jaResults = ArrayList<ConfigResult>()
         if ("Jpan" in installed && jaPages.isNotEmpty()) {
             val jaCfgs = listOf(
@@ -276,7 +243,45 @@ object BenchRunner {
             }
         }
 
-        // 9. Process isolation (:ocr remote service)
+        // =========================================================================
+        // 2. ML Kit -> Paddle -> DSM-style -> LODE -> Engine-Switch -> :ocr isolation
+        // =========================================================================
+        onProgress("Running official ML Kit (Latin) on ${euroAll.size} European pages...")
+        val mlKitRow = runMlKitBench(context, euroAll, onProgress)
+
+        val paddleRows = ArrayList<EngineCompareRow>()
+        var dsmRow: EngineCompareRow? = null
+        if (paddleReady) {
+            onProgress("Running Paddle ONNX (3t) on ${euroAll.size} European pages...")
+            paddleRows.add(runPaddleBench(context, 3, "Paddle ONNX (3t)", euroAll, onProgress))
+            onProgress("Running Paddle ONNX (auto half cores=${autoThreads}t) on ${euroAll.size} European pages...")
+            paddleRows.add(runPaddleBench(context, autoThreads, "Paddle ONNX (auto half cores=${autoThreads}t)", euroAll, onProgress))
+            onProgress("Running DSM-style (ML Kit Latn + Paddle 3t Cyrl/Grek)...")
+            dsmRow = runDsmStyleBench(context, euroLatn, euroCyrl + euroGrek, onProgress)
+        }
+
+        val lodeDiags = ArrayList<LodePageDiag>()
+        val lodeRow = if (LodeBenchEngine(context).isInstalled()) {
+            onProgress("Running imported LODE on ${euroAll.size} European pages...")
+            runLodeBench(context, euroAll, lodeDiags, onProgress)
+        } else {
+            null
+        }
+
+        val switchPages = euroLatn.take(2)
+        val switchCloseAll = if (paddleReady && switchPages.size >= 2) {
+            onProgress("Running Engine-Switch test (close all + purge)...")
+            runEngineSwitchTest(context, modelDir, autoThreads, switchPages, keepMlKitOpen = false)
+        } else {
+            emptyList()
+        }
+        val switchKeepMlKit = if (paddleReady && switchPages.size >= 2) {
+            onProgress("Running Engine-Switch test (ML Kit kept open/cached)...")
+            runEngineSwitchTest(context, modelDir, autoThreads, switchPages, keepMlKitOpen = true)
+        } else {
+            emptyList()
+        }
+
         onProgress("Running :ocr isolated process test...")
         val isoPage = euroLatn.firstOrNull() ?: allPages.first()
         val isolation = runIsolationTest(context, modelDir, isoPage)
@@ -296,6 +301,7 @@ object BenchRunner {
             jaResults = jaResults,
             allowlistCompare = allowlistCompare,
             engines = listOfNotNull(saScopedRow, saAllEnabledRow, mlKitRow) + paddleRows + listOfNotNull(dsmRow, lodeRow),
+            lodeDiags = lodeDiags,
             switchCloseAll = switchCloseAll,
             switchKeepMlKit = switchKeepMlKit,
             isolation = isolation,
@@ -457,8 +463,8 @@ object BenchRunner {
 
         val pssAfterUnload = MemoryMetrics.sampleSelf()
         val row = EngineCompareRow(
-            engineName = "ScreenAI (auto ${perfCores}t/${perfCores}p shared, scoped)",
-            threadsLabel = "auto ${perfCores}t/${perfCores}p (perfCores)",
+            engineName = "ScreenAI (auto half cores=${perfCores}t/${perfCores}p shared, scoped)",
+            threadsLabel = "auto (half cores) ${perfCores}t/${perfCores}p",
             initMs = firstInitMs,
             firstPageMs = times.firstOrNull() ?: 0.0,
             medianPageMs = medianOf(times),
@@ -550,7 +556,7 @@ object BenchRunner {
 
         return EngineCompareRow(
             engineName = "ScreenAI all scripts enabled",
-            threadsLabel = "auto ${perfCores}t/${perfCores}p (perfCores)",
+            threadsLabel = "auto (half cores) ${perfCores}t/${perfCores}p",
             initMs = initMs,
             firstPageMs = times.firstOrNull() ?: 0.0,
             medianPageMs = medianOf(times),
@@ -1062,6 +1068,7 @@ object BenchRunner {
     private suspend fun runLodeBench(
         context: Context,
         pages: List<BenchPage>,
+        diagOut: MutableList<LodePageDiag>,
         onProgress: (String) -> Unit,
     ): EngineCompareRow? {
         val lode = LodeBenchEngine(context)
@@ -1086,14 +1093,16 @@ object BenchRunner {
             }
         }
 
+        val diagLangs = setOf("en", "pt", "ru", "el")
+        val seenDiagLangs = HashSet<String>()
         val times = ArrayList<Double>(pages.size)
         val perLang = LinkedHashMap<String, MutableList<Double>>()
         try {
             for ((i, page) in pages.withIndex()) {
                 val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
                 val t0 = System.nanoTime()
-                val lines = try {
-                    lode.recognize(bmp)
+                val parsed = try {
+                    lode.recognizeWithDiag(bmp)
                 } finally {
                     bmp.recycle()
                 }
@@ -1104,7 +1113,21 @@ object BenchRunner {
                 if (s.totalPssKb > peak.totalPssKb) peak = s
                 if (page.groundTruth.isNotEmpty()) {
                     perLang.getOrPut(page.lang) { ArrayList() }.add(
-                        CerUtils.cer(page.groundTruth, lines.joinToString("")) * 100.0
+                        CerUtils.cer(page.groundTruth, parsed.lines.joinToString("")) * 100.0
+                    )
+                }
+                if (page.lang in diagLangs && seenDiagLangs.add(page.lang)) {
+                    fun oneLine160(raw: String): String =
+                        raw.replace(Regex("[\\r\\n\\t]+"), " ").trim().take(160)
+                    diagOut.add(
+                        LodePageDiag(
+                            lang = page.lang,
+                            file = page.file,
+                            dirCounts = parsed.dirCounts,
+                            lineCount = parsed.lines.size,
+                            hypSnippet = oneLine160(parsed.lines.joinToString(" | ")),
+                            gtSnippet = oneLine160(page.groundTruth),
+                        )
                     )
                 }
                 onProgress("LODE: ${i + 1}/${pages.size} (${"%.0f".format(Locale.US, ms)} ms)")
@@ -1231,6 +1254,7 @@ object BenchRunner {
         jaResults: List<ConfigResult>,
         allowlistCompare: AllowlistCompareResult,
         engines: List<EngineCompareRow>,
+        lodeDiags: List<LodePageDiag>,
         switchCloseAll: List<EngineSwitchStep>,
         switchKeepMlKit: List<EngineSwitchStep>,
         isolation: IsolationResult,
@@ -1256,17 +1280,18 @@ object BenchRunner {
 
         val langs = listOf("en", "pt", "es", "fr", "de", "it", "pl", "ru", "uk", "el")
         appendLine("### Engine Comparison (10 European Pages: EN/PT/ES/FR/DE/IT/PL + RU/UK + EL, 50 ms PSS sampler)")
-        appendLine("| Engine | Threads | Init ms | 1st ms | Median ms | Start | Init | 1st | Peak (NatHeap) | After Close Only | After Close+Purge |")
-        appendLine("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        appendLine("| Engine | Threads | Init ms | 1st ms | Median ms | Start | Init | 1st | Peak (NatHeap) | After Close Only | After Close+Purge | Residual vs app start |")
+        appendLine("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for (e in engines) {
             val closeOnly = e.pssAfterCloseOnly?.let { String.format(Locale.US, "%.1f MB", it.pssMb()) } ?: "-"
+            val residualMb = e.pssAfterUnload.pssMb() - appStartMem.pssMb()
             appendLine(
                 String.format(
                     Locale.US,
-                    "| %s | %s | %.0f | %.0f | %.0f | %.1f MB | %.1f MB | %.1f MB | %.1f MB (%.1f) | %s | %.1f MB |",
+                    "| %s | %s | %.0f | %.0f | %.0f | %.1f MB | %.1f MB | %.1f MB | %.1f MB (%.1f) | %s | %.1f MB | %+.1f MB |",
                     e.engineName, e.threadsLabel, e.initMs, e.firstPageMs, e.medianPageMs,
                     e.pssStart.pssMb(), e.pssAfterInit.pssMb(), e.pssAfterFirst.pssMb(),
-                    e.pssPeak.pssMb(), e.pssPeak.nativeHeapMb(), closeOnly, e.pssAfterUnload.pssMb(),
+                    e.pssPeak.pssMb(), e.pssPeak.nativeHeapMb(), closeOnly, e.pssAfterUnload.pssMb(), residualMb,
                 )
             )
         }
@@ -1280,6 +1305,19 @@ object BenchRunner {
                 if (v == null || v.isNaN()) "-" else String.format(Locale.US, "%.2f%%", v)
             }
             appendLine("| ${e.engineName} | " + cells.joinToString(" | ") + " |")
+        }
+        if (lodeDiags.isNotEmpty()) {
+            appendLine()
+            appendLine("### LODE Parser Diagnostics (EN / PT / RU / EL)")
+            for (d in lodeDiags) {
+                val c0 = d.dirCounts[0] ?: 0
+                val c2 = d.dirCounts[2] ?: 0
+                val c3 = d.dirCounts[3] ?: 0
+                val c4 = d.dirCounts[4] ?: 0
+                appendLine("- **${d.lang.uppercase(Locale.US)}** (`${d.file}`): entries `dir0=$c0, dir2=$c2, dir3=$c3, dir4=$c4`, emitted lines=${d.lineCount}")
+                appendLine("  - HYP[0..160]: `${d.hypSnippet}`")
+                appendLine("  - GT [0..160]: `${d.gtSnippet}`")
+            }
         }
         appendLine()
 

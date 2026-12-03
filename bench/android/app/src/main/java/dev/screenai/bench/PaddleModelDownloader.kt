@@ -2,6 +2,7 @@
 package dev.screenai.bench
 
 import android.content.Context
+import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -29,10 +30,13 @@ data class PaddleDownloadSummary(
 
 /**
  * Runtime downloader for official Apache-2.0 PaddlePaddle PP-OCR ONNX models on Hugging Face.
- * Every revision and SHA-256 is pinned; models are stored only in app-private storage.
+ * Every revision (40 hex) and SHA-256 (64 hex) is pinned and self-checked; models are stored
+ * only in app-private storage.
  */
 object PaddleModelDownloader {
+    private const val TAG = "PaddleDownload"
     private const val DIR_NAME = "paddle_models"
+    private const val MAX_ATTEMPTS = 5 // 1 initial + up to 4 retries
 
     val SPECS: List<PaddleModelFile> = listOf(
         PaddleModelFile(
@@ -70,7 +74,7 @@ object PaddleModelDownloader {
         PaddleModelFile(
             key = "cyrl",
             repo = "PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx",
-            revision = "2cef88145434beb8afa9dd82d7799eb1ad7b29",
+            revision = "2cef88145434beb8afa9dd82d77d799eb1ad7b29",
             fileName = "inference.onnx",
             expectedSha256 = "5371ee1ddaa7983cc62d0818d99e982b6804638c85e4f960d59a574094e172e5",
             expectedBytes = 8048799L,
@@ -78,7 +82,7 @@ object PaddleModelDownloader {
         PaddleModelFile(
             key = "cyrl",
             repo = "PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx",
-            revision = "2cef88145434beb8afa9dd82d7799eb1ad7b29",
+            revision = "2cef88145434beb8afa9dd82d77d799eb1ad7b29",
             fileName = "inference.yml",
             expectedSha256 = "5c76cc91fa98410178a09f498db10050d0ec1634a660053d3005ab7be581f501",
             expectedBytes = null,
@@ -101,6 +105,24 @@ object PaddleModelDownloader {
         ),
     )
 
+    private val hex40 = Regex("^[0-9a-f]{40}$")
+    private val hex64 = Regex("^[0-9a-f]{64}$")
+
+    init {
+        validateSpecs()
+    }
+
+    fun validateSpecs() {
+        for (s in SPECS) {
+            require(hex40.matches(s.revision)) {
+                "Invalid Paddle revision for ${s.relPath()}: '${s.revision}' (expected 40 lowercase hex chars)"
+            }
+            require(hex64.matches(s.expectedSha256)) {
+                "Invalid Paddle sha256 for ${s.relPath()}: '${s.expectedSha256}' (expected 64 lowercase hex chars)"
+            }
+        }
+    }
+
     fun modelsDir(context: Context): File = File(context.filesDir, DIR_NAME)
 
     fun fileFor(context: Context, key: String, fileName: String): File =
@@ -119,10 +141,19 @@ object PaddleModelDownloader {
         return !root.exists() || root.deleteRecursively()
     }
 
+    private class HttpFailure(
+        val code: Int,
+        val host: String,
+        val relPath: String,
+        val bodySnippet: String,
+        val retryAfterSec: Long?,
+    ) : IOException("HTTP $code host=$host file=$relPath body=$bodySnippet")
+
     fun downloadAll(
         context: Context,
         onProgress: (String) -> Unit,
     ): PaddleDownloadSummary {
+        validateSpecs()
         val t0 = System.nanoTime()
         val root = modelsDir(context)
         root.mkdirs()
@@ -139,33 +170,7 @@ object PaddleModelDownloader {
             onProgress("[${idx + 1}/${SPECS.size}] Downloading Paddle ${spec.relPath()}...")
             target.parentFile?.mkdirs()
             val tmp = File(target.parentFile, "${target.name}.tmp")
-            val digest = MessageDigest.getInstance("SHA-256")
-            var written = 0L
-
-            downloadWithRedirects(spec.url()) { conn ->
-                conn.inputStream.use { ins ->
-                    FileOutputStream(tmp).use { fos ->
-                        val buf = ByteArray(32 * 1024)
-                        while (true) {
-                            val n = ins.read(buf)
-                            if (n <= 0) break
-                            fos.write(buf, 0, n)
-                            digest.update(buf, 0, n)
-                            written += n
-                        }
-                    }
-                }
-            }
-
-            if (spec.expectedBytes != null && written != spec.expectedBytes) {
-                tmp.delete()
-                throw IOException("Size mismatch for ${spec.relPath()}: expected ${spec.expectedBytes}, got $written")
-            }
-            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-            if (actualSha != spec.expectedSha256) {
-                tmp.delete()
-                throw IOException("SHA-256 mismatch for ${spec.relPath()}: expected ${spec.expectedSha256}, got $actualSha")
-            }
+            val written = downloadWithRetries(spec, tmp, onProgress)
             if (!tmp.renameTo(target)) {
                 tmp.copyTo(target, overwrite = true)
                 tmp.delete()
@@ -177,10 +182,71 @@ object PaddleModelDownloader {
         return PaddleDownloadSummary(SPECS.size, totalBytes, elapsedMs)
     }
 
-    private fun downloadWithRedirects(initialUrl: String, block: (HttpURLConnection) -> Unit) {
+    private fun downloadWithRetries(
+        spec: PaddleModelFile,
+        tmp: File,
+        onProgress: (String) -> Unit,
+    ): Long {
+        var lastError: Throwable? = null
+        for (attempt in 1..MAX_ATTEMPTS) {
+            try {
+                // Always restart redirect chain from huggingface.co because CDN URLs are signed/expiring.
+                val digest = MessageDigest.getInstance("SHA-256")
+                var written = 0L
+                downloadFollowingRedirects(spec.url(), spec.relPath()) { conn ->
+                    conn.inputStream.use { ins ->
+                        FileOutputStream(tmp).use { fos ->
+                            val buf = ByteArray(32 * 1024)
+                            while (true) {
+                                val n = ins.read(buf)
+                                if (n <= 0) break
+                                fos.write(buf, 0, n)
+                                digest.update(buf, 0, n)
+                                written += n
+                            }
+                        }
+                    }
+                }
+                if (spec.expectedBytes != null && written != spec.expectedBytes) {
+                    tmp.delete()
+                    throw IOException("Size mismatch file=${spec.relPath()} expected=${spec.expectedBytes} got=$written")
+                }
+                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                if (actualSha != spec.expectedSha256) {
+                    tmp.delete()
+                    throw IOException("SHA-256 mismatch file=${spec.relPath()} expected=${spec.expectedSha256} got=$actualSha")
+                }
+                return written
+            } catch (e: HttpFailure) {
+                tmp.delete()
+                lastError = e
+                val retryable = e.code == 408 || e.code == 429 || e.code in 500..599
+                if (!retryable || attempt == MAX_ATTEMPTS) throw e
+                val backoffMs = (e.retryAfterSec?.times(1000L)) ?: (1000L shl (attempt - 1))
+                onProgress("Retry $attempt/${MAX_ATTEMPTS - 1} for ${spec.relPath()} after HTTP ${e.code} (${backoffMs} ms)...")
+                Thread.sleep(backoffMs.coerceIn(500L, 30_000L))
+            } catch (e: IOException) {
+                tmp.delete()
+                lastError = e
+                if (attempt == MAX_ATTEMPTS) throw e
+                val backoffMs = 1000L shl (attempt - 1)
+                onProgress("Retry $attempt/${MAX_ATTEMPTS - 1} for ${spec.relPath()} after IO error (${backoffMs} ms)...")
+                Thread.sleep(backoffMs.coerceIn(500L, 30_000L))
+            }
+        }
+        throw lastError ?: IOException("Download failed for ${spec.relPath()}")
+    }
+
+    private fun downloadFollowingRedirects(
+        initialUrl: String,
+        relPath: String,
+        block: (HttpURLConnection) -> Unit,
+    ) {
         var current = initialUrl
         for (hop in 0..8) {
-            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+            val parsed = URL(current)
+            val host = parsed.host ?: "unknown"
+            val conn = (parsed.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 30_000
                 readTimeout = 60_000
@@ -188,14 +254,22 @@ object PaddleModelDownloader {
             }
             try {
                 val code = conn.responseCode
+                Log.d(TAG, "hop=$hop code=$code host=$host file=$relPath")
                 if (code in 301..308) {
                     val loc = conn.getHeaderField("Location")
-                        ?: throw IOException("HTTP $code without Location for $current")
-                    current = URL(URL(current), loc).toString()
+                        ?: throw HttpFailure(code, host, relPath, "(redirect without Location)", null)
+                    current = URL(parsed, loc).toString()
                     continue
                 }
                 if (code !in 200..299) {
-                    throw IOException("HTTP $code downloading $current")
+                    val errText = try {
+                        conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                    val snippet = errText.replace('\n', ' ').replace('\r', ' ').trim().take(200)
+                    val retryAfter = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
+                    throw HttpFailure(code, host, relPath, snippet.ifEmpty { "(empty body)" }, retryAfter)
                 }
                 block(conn)
                 return
@@ -203,13 +277,13 @@ object PaddleModelDownloader {
                 conn.disconnect()
             }
         }
-        throw IOException("Too many redirects for $initialUrl")
+        throw IOException("Too many redirects host=${URL(current).host} file=$relPath")
     }
 
     private fun sha256File(file: File): String {
         val md = MessageDigest.getInstance("SHA-256")
         file.inputStream().use { ins ->
-            val buf = ByteArray(32 * 1024)
+            val buf = ByteArray(16 * 1024)
             while (true) {
                 val n = ins.read(buf)
                 if (n <= 0) break

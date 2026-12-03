@@ -889,6 +889,36 @@ jobs:
           print(f"Staged {len(merged['pages'])} synthetic OFL PNG pages into APK assets.")
           PY
 
+      - name: Verify pinned Paddle ONNX Hugging Face URLs (1-byte Range probe, no model stored)
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, sys
+          from pathlib import Path
+
+          src = Path("bench/android/app/src/main/java/dev/screenai/bench/PaddleModelDownloader.kt").read_text()
+          pattern = re.compile(
+              r'PaddleModelFile\(\s*'
+              r'key\s*=\s*"([^"]+)",\s*'
+              r'repo\s*=\s*"([^"]+)",\s*'
+              r'revision\s*=\s*"([^"]+)",\s*'
+              r'fileName\s*=\s*"([^"]+)",\s*'
+              r'expectedSha256\s*=\s*"([^"]+)"',
+              re.S,
+          )
+          matches = pattern.findall(src)
+          assert len(matches) == 8, f"Expected 8 Paddle specs, found {len(matches)}"
+          for key, repo, rev, fname, sha in matches:
+              assert re.fullmatch(r"[0-9a-f]{40}", rev), f"Bad rev for {key}/{fname}: {rev}"
+              assert re.fullmatch(r"[0-9a-f]{64}", sha), f"Bad sha256 for {key}/{fname}: {sha}"
+              url = f"https://huggingface.co/{repo}/resolve/{rev}/{fname}"
+              print(f"Probing {key}/{fname}: {url}")
+              r = subprocess.run(["curl", "-sfL", "-r", "0-0", "-o", "/dev/null", url])
+              if r.returncode != 0:
+                  print(f"FAIL: curl returned {r.returncode} for {url}", file=sys.stderr)
+                  sys.exit(1)
+          print(f"PASS: All {len(matches)} pinned Paddle Hugging Face URLs returned 2xx (1-byte Range probe).")
+          PY
+
       - name: Build debug APK (arm64-v8a)
         env:
           ANDROID_HOME: /usr/local/lib/android/sdk

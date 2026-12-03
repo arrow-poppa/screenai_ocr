@@ -5,6 +5,11 @@ package dev.screenai.bench.lode
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+data class LodeParseResult(
+    val lines: List<String>,
+    val dirCounts: Map<Int, Int>,
+)
+
 internal object LodeResponseParser {
     private data class Field(
         val number: Int,
@@ -30,19 +35,24 @@ internal object LodeResponseParser {
         "google_ocr", "Unsupported", "Request", "mediapipe",
     )
 
-    fun parseLines(data: ByteArray): List<String> {
-        val root = parseMessage(data, 0, data.size, 0) ?: return emptyList()
-        val inner = findInnerDataMessage(root) ?: return emptyList()
-        val imageInfo = inner.fields.firstOrNull { it.number == 2 }?.child ?: return emptyList()
+    fun parseLines(data: ByteArray): List<String> = parseWithDiag(data).lines
+
+    fun parseWithDiag(data: ByteArray): LodeParseResult {
+        val emptyCounts = mapOf(0 to 0, 2 to 0, 3 to 0, 4 to 0)
+        val root = parseMessage(data, 0, data.size, 0) ?: return LodeParseResult(emptyList(), emptyCounts)
+        val inner = findInnerDataMessage(root) ?: return LodeParseResult(emptyList(), emptyCounts)
+        val imageInfo = inner.fields.firstOrNull { it.number == 2 }?.child ?: return LodeParseResult(emptyList(), emptyCounts)
         val entries = imageInfo.fields.filter { it.number == 7 && it.child != null }
 
         data class RawEntry(val dir: Int, val text: String?)
+        val dirCounts = linkedMapOf(0 to 0, 2 to 0, 3 to 0, 4 to 0)
         val parsed = entries.mapNotNull { entry ->
             val msg = entry.child ?: return@mapNotNull null
             val dir = msg.fields.firstOrNull { it.number == 4 }?.numberValue?.toInt() ?: return@mapNotNull null
             if (dir != DIR_LINE && dir != DIR_LINE_ALT && dir != DIR_CHAR && dir != DIR_CHAR_ALT) {
                 return@mapNotNull null
             }
+            dirCounts[dir] = (dirCounts[dir] ?: 0) + 1
             val text = msg.fields.firstOrNull { it.number == 15 }?.text?.let { cleanText(it) }
             RawEntry(dir, text)
         }
@@ -62,7 +72,7 @@ internal object LodeResponseParser {
                 }
             }
         }
-        return out
+        return LodeParseResult(out, dirCounts)
     }
 
     private fun findInnerDataMessage(root: Message): Message? {
