@@ -128,6 +128,7 @@ def make_ja_vertical_dense(out_path: Path, long_side: int, serif_jp):
             break
 
     img.save(out_path)
+    return "\n".join(columns)
 
 
 def make_ja_bubbles(out_path: Path, long_side: int, sans_jp):
@@ -186,6 +187,9 @@ def make_ja_bubbles(out_path: Path, long_side: int, sans_jp):
     draw.text((nx0 + int(14 * scale), ny0 + int(10 * scale)), "※ 合成テスト頁（著作権フリー）", font=small_font, fill=(20, 20, 20))
 
     img.save(out_path)
+    gt_lines = [col for _, _, _, _, cols in bubbles for col in cols]
+    gt_lines.append("※ 合成テスト頁（著作権フリー）")
+    return "\n".join(gt_lines)
 
 
 def make_ja_mixed_furigana(out_path: Path, long_side: int, sans_jp, serif_jp):
@@ -256,6 +260,10 @@ def make_ja_mixed_furigana(out_path: Path, long_side: int, sans_jp, serif_jp):
         col_x -= int(165 * scale)
 
     img.save(out_path)
+    gt_lines = ["技術検証メモ：振り仮名付き混在レイアウト"]
+    gt_lines.extend("".join(t for t, _ in segs) for segs in horiz_lines)
+    gt_lines.extend("".join(t for t, _ in col) for col in vert_cols)
+    return "\n".join(gt_lines)
 
 
 def make_latn_dense(out_path: Path, long_side: int, sans_font):
@@ -301,6 +309,7 @@ def make_latn_dense(out_path: Path, long_side: int, sans_font):
         draw.text((int(75 * scale), y), line, font=body_f, fill=(20, 20, 20))
         y += int(52 * scale)
     img.save(out_path)
+    return "\n".join(["Offline OCR Performance Evaluation Report"] + [l for l in paragraphs if l])
 
 
 def make_latn_bubbles(out_path: Path, long_side: int, sans_font):
@@ -338,6 +347,7 @@ def make_latn_bubbles(out_path: Path, long_side: int, sans_font):
             tw = bb[2] - bb[0]
             draw.text((scx - tw // 2, sy + i * lh), line, font=font, fill=(15, 15, 15))
     img.save(out_path)
+    return "\n".join(line for _, _, _, _, lines in bubbles for line in lines)
 
 
 def make_script_page(out_path: Path, font_obj, title_lines: list[str], rtl: bool = False):
@@ -379,7 +389,7 @@ def main() -> int:
     sans_deva = load_font(all_fonts, ["NotoSansDevanagari-Regular.ttf", "NotoSerifDevanagari-Regular.ttf"], 44)
     sans_thai = load_font(all_fonts, ["NotoSansThai-Regular.ttf", "NotoSerifThai-Regular.ttf"], 44)
 
-    manifest = {"raqm": raqm_ok, "bench": {}, "scripts": {}}
+    manifest = {"raqm": raqm_ok, "bench": {}, "scripts": {}, "ground_truth": {}}
 
     for cap in (1600, 2048):
         ja_files = [
@@ -387,16 +397,16 @@ def main() -> int:
             out_dir / f"ja_bubbles_{cap}.png",
             out_dir / f"ja_mixed_furigana_{cap}.png",
         ]
-        make_ja_vertical_dense(ja_files[0], cap, serif_jp)
-        make_ja_bubbles(ja_files[1], cap, sans_jp)
-        make_ja_mixed_furigana(ja_files[2], cap, sans_jp, serif_jp)
+        manifest["ground_truth"][str(ja_files[0])] = make_ja_vertical_dense(ja_files[0], cap, serif_jp)
+        manifest["ground_truth"][str(ja_files[1])] = make_ja_bubbles(ja_files[1], cap, sans_jp)
+        manifest["ground_truth"][str(ja_files[2])] = make_ja_mixed_furigana(ja_files[2], cap, sans_jp, serif_jp)
 
         latn_files = [
             out_dir / f"latn_dense_{cap}.png",
             out_dir / f"latn_bubbles_{cap}.png",
         ]
-        make_latn_dense(latn_files[0], cap, sans_latn)
-        make_latn_bubbles(latn_files[1], cap, sans_latn)
+        manifest["ground_truth"][str(latn_files[0])] = make_latn_dense(latn_files[0], cap, sans_latn)
+        manifest["ground_truth"][str(latn_files[1])] = make_latn_bubbles(latn_files[1], cap, sans_latn)
 
         manifest["bench"][f"ja_{cap}"] = [str(p) for p in ja_files]
         manifest["bench"][f"latn_{cap}"] = [str(p) for p in latn_files]
@@ -497,6 +507,7 @@ def main() -> int:
         p = out_dir / f"script_{script.lower()}.png"
         make_script_page(p, font_obj, lines, rtl=rtl)
         manifest["scripts"][script] = str(p)
+        manifest["ground_truth"][str(p)] = "\n".join(lines)
 
     with open(out_dir / "manifest.json", "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)

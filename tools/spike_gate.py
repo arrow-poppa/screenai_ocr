@@ -219,7 +219,8 @@ class SkBitmap(ctypes.Structure):
 
 
 def load_c_api(lib_path: str, model_dir: str, light_mode: bool = False):
-    S = ctypes.CDLL(lib_path)
+    dll_mode = getattr(os, "RTLD_LAZY", ctypes.DEFAULT_MODE)
+    S = ctypes.CDLL(lib_path, mode=dll_mode)
     SIZE = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_char_p)
     CONTENT = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_void_p)
 
@@ -298,7 +299,7 @@ def cmd_worker(args) -> int:
         else:
             decoded_lines = decode_visual_annotation_lines(out)
             joined_text = "\n".join(l["text"] for l in decoded_lines).encode("utf-8")
-            results[img] = {
+            entry = {
                 "ok": True,
                 "len": len(out),
                 "sha256": hashlib.sha256(out).hexdigest(),
@@ -306,6 +307,9 @@ def cmd_worker(args) -> int:
                 "line_count": len(decoded_lines),
                 "ms": round(dt_ms, 2),
             }
+            if args.save_lines:
+                entry["lines"] = [l["text"] for l in decoded_lines]
+            results[img] = entry
     edges = {}
     if args.edges and images:
         for name, (d, w, h, ct) in [
@@ -349,7 +353,8 @@ def collect_testdata_images(testdata_dir: Path) -> tuple[list[Path], list[Path]]
     return canonical, extra
 
 
-def run_worker(lib: str, model_dir: str, images: list[str], edges: bool = True, light: bool = False) -> dict:
+def run_worker(lib: str, model_dir: str, images: list[str], edges: bool = True, light: bool = False,
+               save_lines: bool = False, extra_env: dict | None = None) -> dict:
     with tempfile.TemporaryDirectory(prefix="spike_gate_") as td:
         in_json = os.path.join(td, "images.json")
         out_json = os.path.join(td, "out.json")
@@ -373,7 +378,12 @@ def run_worker(lib: str, model_dir: str, images: list[str], edges: bool = True, 
             cmd.append("--edges")
         if light:
             cmd.append("--light")
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if save_lines:
+            cmd.append("--save-lines")
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(f"Worker failed for {lib} (rc={proc.returncode}):\n{proc.stderr[-3000:]}")
         with open(out_json, "r", encoding="utf-8") as f:
@@ -860,6 +870,31 @@ def parse_max_rss_kb(time_stderr: str) -> int:
     return int(m.group(1))
 
 
+def kb_to_mb(kb: int) -> float:
+    return round(kb / 1024.0, 2) if kb >= 0 else -1.0
+
+
+def levenshtein(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if len(a) < len(b):
+        a, b = b, a
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i] + [0] * len(b)
+        for j, cb in enumerate(b, 1):
+            cost = 0 if ca == cb else 1
+            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+        prev = curr
+    return prev[-1]
+
+
+def norm_for_cer(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
 def cmd_bench(args) -> int:
     manifest = json.loads(Path(args.pages_manifest).read_text(encoding="utf-8"))
     rows = []
@@ -867,6 +902,7 @@ def cmd_bench(args) -> int:
     configs = [
         ("default", {}),
         ("2t_2p", {"SCREENAI_NUM_THREADS": "2", "SCREENAI_POOL_SIZE": "2"}),
+        ("1t_1p", {"SCREENAI_NUM_THREADS": "1", "SCREENAI_POOL_SIZE": "1"}),
     ]
 
     for script_key, script_label in [("ja", "Japanese"), ("latn", "Latin")]:
@@ -875,12 +911,11 @@ def cmd_bench(args) -> int:
             for cfg_name, extra_env in configs:
                 for light in (False, True):
                     env = os.environ.copy()
-                    env.pop("SCREENAI_NUM_THREADS", None)
-                    env.pop("SCREENAI_POOL_SIZE", None)
+                    for k in ("SCREENAI_NUM_THREADS", "SCREENAI_POOL_SIZE", "SCREENAI_SHARED_MODEL",
+                              "SCREENAI_SHARED_WEIGHTS_CACHE", "SCREENAI_MALLOPT", "SCREENAI_MEM_BREAKDOWN"):
+                        env.pop(k, None)
                     env.update(extra_env)
                     cmd = [
-                        "/usr/bin/time",
-                        "-v",
                         args.spike_bench,
                         args.model_dir,
                         "1" if light else "0",
@@ -890,13 +925,16 @@ def cmd_bench(args) -> int:
                     if proc.returncode != 0:
                         raise RuntimeError(f"spike_bench failed ({script_key}, {cap}, {cfg_name}, light={light}):\n{proc.stderr}")
                     data = json.loads(proc.stdout.strip().splitlines()[-1])
-                    rss_kb = parse_max_rss_kb(proc.stderr)
-                    rss_mb = rss_kb / 1024.0
+                    mem = data["mem"]
+                    peak_kb = max(mem["steady_state"]["vm_hwm_kb"], mem["steady_state"]["ru_maxrss_kb"])
+                    peak_mb = kb_to_mb(peak_kb)
                     rows.append(
                         {
                             "arch": args.arch_label,
                             "script": script_label,
                             "cap_px": cap,
+                            "num_images": data["num_images"],
+                            "resolutions": data["resolutions"],
                             "threading": cfg_name,
                             "light_mode": light,
                             "cold_init_ms": data["cold_init_ms"],
@@ -905,9 +943,14 @@ def cmd_bench(args) -> int:
                             "min_page_ms": data["min_page_ms"],
                             "max_page_ms": data["max_page_ms"],
                             "runs": data["runs"],
-                            "peak_rss_kb": rss_kb,
-                            "peak_rss_mb": round(rss_mb, 2),
-                            "under_150mb": rss_mb < 150.0,
+                            "rss_start_mb": kb_to_mb(mem["after_start"]["vm_rss_kb"]),
+                            "rss_init_mb": kb_to_mb(mem["after_init"]["vm_rss_kb"]),
+                            "rss_first_mb": kb_to_mb(mem["after_first_page"]["vm_rss_kb"]),
+                            "rss_steady_mb": kb_to_mb(mem["steady_state"]["vm_rss_kb"]),
+                            "peak_hwm_mb": kb_to_mb(mem["steady_state"]["vm_hwm_kb"]),
+                            "peak_ru_mb": kb_to_mb(mem["steady_state"]["ru_maxrss_kb"]),
+                            "peak_rss_mb": peak_mb,
+                            "under_150mb": peak_mb < 150.0,
                             "under_2s": data["median_page_ms"] < 2000.0,
                         }
                     )
@@ -918,20 +961,22 @@ def cmd_bench(args) -> int:
         else f"Linux {args.arch_label} reference"
     )
     md_lines = [
-        f"## Deliverable F — Benchmarks ({args.arch_label})",
+        f"## Deliverable F — Benchmarks ({args.arch_label}, single-page decode, in-process RSS)",
         "",
         f"> **Note:** {header_note}. Report-only targets (not CI gates): peak RSS < 150 MB and median per-page < 2000 ms on arm64.",
         "",
-        f"| Script | Cap (px) | Config | Light | Cold Init (ms) | First Page (ms) | Median/Page (ms, N={args.runs}) | Min–Max (ms) | Peak RSS (MB) | Targets (<150MB / <2s) |",
-        "|---|---:|---|---|---:|---:|---:|---|---:|---|",
+        f"| Script | Pages (Res) | Config | Light | Cold Init (ms) | 1st Page (ms) | Median/Page (ms, N={args.runs}) | RSS Start / Init / 1st / Steady (MB) | Peak HWM (MB) | Targets |",
+        "|---|---|---|---|---:|---:|---:|---|---:|---|",
     ]
     for r in rows:
         t_rss = "OK" if r["under_150mb"] else "OVER"
         t_lat = "OK" if r["under_2s"] else "OVER"
+        res_str = f"{r['num_images']}×{r['resolutions'][0]}" if r["resolutions"] else str(r["cap_px"])
+        rss_chain = f"{r['rss_start_mb']:.1f} / {r['rss_init_mb']:.1f} / {r['rss_first_mb']:.1f} / {r['rss_steady_mb']:.1f}"
         md_lines.append(
-            f"| {r['script']} | {r['cap_px']} | `{r['threading']}` | {'on' if r['light_mode'] else 'off'} | "
+            f"| {r['script']} | {res_str} | `{r['threading']}` | {'on' if r['light_mode'] else 'off'} | "
             f"{r['cold_init_ms']:.1f} | {r['first_page_ms']:.1f} | **{r['median_page_ms']:.1f}** | "
-            f"{r['min_page_ms']:.1f}–{r['max_page_ms']:.1f} | **{r['peak_rss_mb']:.1f}** | {t_rss} / {t_lat} |"
+            f"{rss_chain} | **{r['peak_hwm_mb']:.1f}** | {t_rss} / {t_lat} |"
         )
     md = "\n".join(md_lines) + "\n"
     print(md)
@@ -949,6 +994,411 @@ def cmd_bench(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Phase 1 Item 2: Linux x64 comparison (original vs ours)
+# ---------------------------------------------------------------------------
+
+def summarize_text_pair(images: list[str], orig_res: dict, our_res: dict, gt_map: dict | None = None) -> dict:
+    byte_eq = 0
+    total_lines_orig = 0
+    exact_lines = 0
+    ed_ours_vs_orig = 0
+    chars_orig = 0
+    ed_orig_vs_gt = 0
+    ed_ours_vs_gt = 0
+    chars_gt = 0
+
+    for img in images:
+        ro = orig_res[img]
+        ru = our_res[img]
+        if ro["ok"] and ru["ok"] and ro["sha256"] == ru["sha256"] and ro["len"] == ru["len"]:
+            byte_eq += 1
+        lo = ro.get("lines", [])
+        lu = ru.get("lines", [])
+        total_lines_orig += max(len(lo), len(lu))
+        exact_lines += sum(1 for a, b in zip(lo, lu) if a == b)
+        no = norm_for_cer("\n".join(lo))
+        nu = norm_for_cer("\n".join(lu))
+        ed_ours_vs_orig += levenshtein(no, nu)
+        chars_orig += len(no)
+        if gt_map and img in gt_map:
+            ng = norm_for_cer(gt_map[img])
+            ed_orig_vs_gt += levenshtein(ng, no)
+            ed_ours_vs_gt += levenshtein(ng, nu)
+            chars_gt += len(ng)
+
+    out = {
+        "images": len(images),
+        "byte_identical": byte_eq,
+        "total_lines": total_lines_orig,
+        "exact_lines": exact_lines,
+        "exact_line_pct": round(100.0 * exact_lines / total_lines_orig, 2) if total_lines_orig else 100.0,
+        "cer_ours_vs_orig_pct": round(100.0 * ed_ours_vs_orig / chars_orig, 3) if chars_orig else 0.0,
+    }
+    if gt_map and chars_gt:
+        out["cer_orig_vs_gt_pct"] = round(100.0 * ed_orig_vs_gt / chars_gt, 3)
+        out["cer_ours_vs_gt_pct"] = round(100.0 * ed_ours_vs_gt / chars_gt, 3)
+    return out
+
+
+def cmd_x64_compare(args) -> int:
+    testdata_dir = Path(args.testdata_dir)
+    canonical, _extra = collect_testdata_images(testdata_dir)
+    manifest = json.loads(Path(args.pages_manifest).read_text(encoding="utf-8"))
+    gt_map: dict[str, str] = manifest.get("ground_truth", {})
+
+    gen_ja = manifest["bench"]["ja_1600"] + manifest["bench"]["ja_2048"]
+    gen_latn = manifest["bench"]["latn_1600"] + manifest["bench"]["latn_2048"]
+    gen_scripts = list(manifest["scripts"].values())
+    gen_all = list(dict.fromkeys(gen_ja + gen_latn + gen_scripts))
+
+    all_imgs = [str(p) for p in canonical] + gen_all
+    print(f"Running x64 comparison on {len(canonical)} testdata + {len(gen_all)} generated pages...")
+    orig = run_worker(args.orig_lib, args.model_dir, all_imgs, edges=True, save_lines=True)
+    ours = run_worker(args.our_lib, args.model_dir, all_imgs, edges=True, save_lines=True)
+
+    sets = {
+        "testdata_96": summarize_text_pair([str(p) for p in canonical], orig["results"], ours["results"]),
+        "generated_all": summarize_text_pair(gen_all, orig["results"], ours["results"], gt_map),
+        "generated_ja": summarize_text_pair(gen_ja, orig["results"], ours["results"], gt_map),
+        "generated_latn": summarize_text_pair(gen_latn, orig["results"], ours["results"], gt_map),
+        "generated_scripts": summarize_text_pair(gen_scripts, orig["results"], ours["results"], gt_map),
+    }
+
+    # Benchmark both original and ours via standalone C API driver (spike_unload bench).
+    bench_rows = []
+    for lib_label, lib_path in [("orig_x64", args.orig_lib), ("ours_x64", args.our_lib)]:
+        for script_key, script_label in [("ja", "Japanese"), ("latn", "Latin")]:
+            for cap in (1600, 2048):
+                images = manifest["bench"][f"{script_key}_{cap}"]
+                for light in (False, True):
+                    cmd = [
+                        args.spike_unload,
+                        "bench",
+                        lib_path,
+                        args.model_dir,
+                        "1" if light else "0",
+                        str(args.runs),
+                    ] + images
+                    proc = subprocess.run(cmd, capture_output=True, text=True)
+                    if proc.returncode != 0:
+                        raise RuntimeError(f"spike_unload bench failed ({lib_label}, {script_key}, {cap}, light={light}):\n{proc.stderr}")
+                    d = json.loads(proc.stdout.strip().splitlines()[-1])
+                    m = d["mem"]
+                    bench_rows.append(
+                        {
+                            "lib": lib_label,
+                            "script": script_label,
+                            "cap_px": cap,
+                            "num_images": d["num_images"],
+                            "resolutions": d["resolutions"],
+                            "light_mode": light,
+                            "cold_init_ms": d["cold_init_ms"],
+                            "first_page_ms": d["first_page_ms"],
+                            "median_page_ms": d["median_page_ms"],
+                            "rss_start_mb": kb_to_mb(m["after_start"]["vm_rss_kb"]),
+                            "rss_init_mb": kb_to_mb(m["after_init"]["vm_rss_kb"]),
+                            "rss_first_mb": kb_to_mb(m["after_first_page"]["vm_rss_kb"]),
+                            "rss_steady_mb": kb_to_mb(m["steady_state"]["vm_rss_kb"]),
+                            "peak_hwm_mb": kb_to_mb(m["steady_state"]["vm_hwm_kb"]),
+                        }
+                    )
+
+    md_lines = [
+        "## Phase 1 Item 2 — Linux x64 Comparison (Original CIPD `linux` vs Ours `SCREENAI_X86_COMPAT=1`)",
+        "",
+        "### Text Accuracy & Similarity",
+        "",
+        "| Dataset | Images | Byte-Identical | Exact Lines (%) | CER Ours vs Orig (%) | CER Orig vs GT (%) | CER Ours vs GT (%) |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for name, s in sets.items():
+        ogt = f"{s['cer_orig_vs_gt_pct']:.3f}%" if "cer_orig_vs_gt_pct" in s else "—"
+        ugt = f"{s['cer_ours_vs_gt_pct']:.3f}%" if "cer_ours_vs_gt_pct" in s else "—"
+        md_lines.append(
+            f"| `{name}` | {s['images']} | {s['byte_identical']}/{s['images']} | "
+            f"{s['exact_lines']}/{s['total_lines']} ({s['exact_line_pct']:.2f}%) | "
+            f"**{s['cer_ours_vs_orig_pct']:.3f}%** | {ogt} | {ugt} |"
+        )
+
+    md_lines.extend(
+        [
+            "",
+            f"### Speed & In-Process RSS on Linux x64 (`spike_unload bench`, N={args.runs})",
+            "",
+            "| Library | Script | Pages (Res) | Light | Cold Init (ms) | 1st Page (ms) | Median/Page (ms) | RSS Start / Init / 1st / Steady (MB) | Peak HWM (MB) |",
+            "|---|---|---|---|---:|---:|---:|---|---:|",
+        ]
+    )
+    for r in bench_rows:
+        res_str = f"{r['num_images']}×{r['resolutions'][0]}" if r["resolutions"] else str(r["cap_px"])
+        rss_chain = f"{r['rss_start_mb']:.1f} / {r['rss_init_mb']:.1f} / {r['rss_first_mb']:.1f} / {r['rss_steady_mb']:.1f}"
+        md_lines.append(
+            f"| `{r['lib']}` | {r['script']} | {res_str} | {'on' if r['light_mode'] else 'off'} | "
+            f"{r['cold_init_ms']:.1f} | {r['first_page_ms']:.1f} | **{r['median_page_ms']:.1f}** | "
+            f"{rss_chain} | **{r['peak_hwm_mb']:.1f}** |"
+        )
+    md = "\n".join(md_lines) + "\n"
+    print(md)
+
+    report = {
+        "orig_meta": orig["meta"],
+        "ours_meta": ours["meta"],
+        "accuracy": sets,
+        "bench": bench_rows,
+    }
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    if args.md_out:
+        Path(args.md_out).write_text(md, encoding="utf-8")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 Item 4: Memory-reduction flag experiments & LM memory breakdown
+# ---------------------------------------------------------------------------
+
+def cmd_mem_experiments(args) -> int:
+    manifest = json.loads(Path(args.pages_manifest).read_text(encoding="utf-8"))
+    ja_images = manifest["bench"]["ja_1600"]
+
+    thread_configs = [
+        ("default (4t/4p)", {}),
+        ("2t_2p", {"SCREENAI_NUM_THREADS": "2", "SCREENAI_POOL_SIZE": "2"}),
+        ("1t_1p", {"SCREENAI_NUM_THREADS": "1", "SCREENAI_POOL_SIZE": "1"}),
+    ]
+    flag_configs = [
+        ("baseline", {}),
+        ("shared_model", {"SCREENAI_SHARED_MODEL": "1"}),
+        ("shared_weights", {"SCREENAI_SHARED_WEIGHTS_CACHE": "1"}),
+        ("shared_both", {"SCREENAI_SHARED_MODEL": "1", "SCREENAI_SHARED_WEIGHTS_CACHE": "1"}),
+    ]
+
+    exp_rows = []
+    for t_name, t_env in thread_configs:
+        for f_name, f_env in flag_configs:
+            env = os.environ.copy()
+            for k in ("SCREENAI_NUM_THREADS", "SCREENAI_POOL_SIZE", "SCREENAI_SHARED_MODEL",
+                      "SCREENAI_SHARED_WEIGHTS_CACHE", "SCREENAI_MALLOPT", "SCREENAI_MEM_BREAKDOWN"):
+                env.pop(k, None)
+            env.update(t_env)
+            env.update(f_env)
+            cmd = [args.spike_bench, args.model_dir, "0", str(args.runs)] + ja_images
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"mem_experiments failed ({t_name}, {f_name}):\n{proc.stderr}")
+            d = json.loads(proc.stdout.strip().splitlines()[-1])
+            m = d["mem"]
+            exp_rows.append(
+                {
+                    "threading": t_name,
+                    "flags": f_name,
+                    "cold_init_ms": d["cold_init_ms"],
+                    "first_page_ms": d["first_page_ms"],
+                    "median_page_ms": d["median_page_ms"],
+                    "rss_start_mb": kb_to_mb(m["after_start"]["vm_rss_kb"]),
+                    "rss_init_mb": kb_to_mb(m["after_init"]["vm_rss_kb"]),
+                    "rss_first_mb": kb_to_mb(m["after_first_page"]["vm_rss_kb"]),
+                    "rss_steady_mb": kb_to_mb(m["steady_state"]["vm_rss_kb"]),
+                    "peak_hwm_mb": kb_to_mb(m["steady_state"]["vm_hwm_kb"]),
+                }
+            )
+
+    # 4c: Detailed memory breakdown of und vs Jpan pool vs lm_compact_fst vs invoke vs beam search.
+    breakdowns = {}
+    for bd_name, bd_env in [
+        ("default_4t4p_baseline", {"SCREENAI_MEM_BREAKDOWN": "1"}),
+        ("default_4t4p_shared_both", {"SCREENAI_MEM_BREAKDOWN": "1", "SCREENAI_SHARED_MODEL": "1", "SCREENAI_SHARED_WEIGHTS_CACHE": "1"}),
+        ("1t1p_shared_both", {"SCREENAI_MEM_BREAKDOWN": "1", "SCREENAI_NUM_THREADS": "1", "SCREENAI_POOL_SIZE": "1", "SCREENAI_SHARED_MODEL": "1", "SCREENAI_SHARED_WEIGHTS_CACHE": "1"}),
+    ]:
+        env = os.environ.copy()
+        for k in ("SCREENAI_NUM_THREADS", "SCREENAI_POOL_SIZE", "SCREENAI_SHARED_MODEL",
+                  "SCREENAI_SHARED_WEIGHTS_CACHE", "SCREENAI_MALLOPT", "SCREENAI_MEM_BREAKDOWN"):
+            env.pop(k, None)
+        env.update(bd_env)
+        cmd = [args.spike_bench, args.model_dir, "0", "1", ja_images[0]]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"breakdown failed ({bd_name}):\n{proc.stderr}")
+        events = []
+        for ln in proc.stderr.splitlines():
+            if ln.startswith("SCREENAI_MEM\t"):
+                parts = ln.split("\t")
+                if len(parts) == 5:
+                    events.append(
+                        {
+                            "stage": parts[1],
+                            "label": parts[2],
+                            "vm_rss_mb": kb_to_mb(int(parts[3])),
+                            "vm_hwm_mb": kb_to_mb(int(parts[4])),
+                        }
+                    )
+        breakdowns[bd_name] = events
+
+    # Verify byte-identical output across all 96 canonical testdata images with both flags ON vs baseline.
+    canonical, _ = collect_testdata_images(Path(args.testdata_dir))
+    can_imgs = [str(p) for p in canonical]
+    base_out = run_worker(args.our_lib, args.model_dir, can_imgs, edges=False)
+    flag_out = run_worker(
+        args.our_lib,
+        args.model_dir,
+        can_imgs,
+        edges=False,
+        extra_env={"SCREENAI_SHARED_MODEL": "1", "SCREENAI_SHARED_WEIGHTS_CACHE": "1"},
+    )
+    flag_match = sum(
+        1
+        for img in can_imgs
+        if base_out["results"][img]["ok"]
+        and flag_out["results"][img]["ok"]
+        and base_out["results"][img]["sha256"] == flag_out["results"][img]["sha256"]
+    )
+    flags_byte_identical = flag_match == len(can_imgs)
+
+    md_lines = [
+        "## Phase 1 Item 4 — Memory-Reduction Flag Experiments (Japanese 1600 px, Light Off)",
+        "",
+        f"- **Byte-identity check (`SCREENAI_SHARED_MODEL=1` + `SCREENAI_SHARED_WEIGHTS_CACHE=1` vs default on 96 `testdata/`):** **{flag_match}/{len(can_imgs)}** ({'PASS' if flags_byte_identical else 'DIFFERS'})",
+        "",
+        f"| Threading | Flags | Cold Init (ms) | 1st Page (ms) | Median/Page (ms, N={args.runs}) | RSS Start / Init / 1st / Steady (MB) | Peak HWM (MB) |",
+        "|---|---|---:|---:|---:|---|---:|",
+    ]
+    for r in exp_rows:
+        rss_chain = f"{r['rss_start_mb']:.1f} / {r['rss_init_mb']:.1f} / {r['rss_first_mb']:.1f} / {r['rss_steady_mb']:.1f}"
+        md_lines.append(
+            f"| `{r['threading']}` | `{r['flags']}` | {r['cold_init_ms']:.1f} | {r['first_page_ms']:.1f} | "
+            f"**{r['median_page_ms']:.1f}** | {rss_chain} | **{r['peak_hwm_mb']:.1f}** |"
+        )
+
+    md_lines.extend(["", "### Second-Pass & LM (`lm_compact_fst`) Memory Breakdown (`SCREENAI_MEM_BREAKDOWN=1`)", ""])
+    for bd_name, events in breakdowns.items():
+        md_lines.append(f"#### `{bd_name}`")
+        md_lines.append("| Stage | Recognizer | VmRSS (MB) | Delta VmRSS (MB) | VmHWM (MB) |")
+        md_lines.append("|---|---|---:|---:|---:|")
+        prev_rss = None
+        for ev in events:
+            delta = f"{ev['vm_rss_mb'] - prev_rss:+.1f}" if prev_rss is not None else "—"
+            prev_rss = ev["vm_rss_mb"]
+            md_lines.append(
+                f"| `{ev['stage']}` | `{ev['label']}` | {ev['vm_rss_mb']:.1f} | {delta} | {ev['vm_hwm_mb']:.1f} |"
+            )
+        md_lines.append("")
+
+    md = "\n".join(md_lines) + "\n"
+    print(md)
+
+    report = {
+        "flag_byte_identical_count": flag_match,
+        "flag_byte_identical_total": len(can_imgs),
+        "flags_byte_identical": flags_byte_identical,
+        "experiments": exp_rows,
+        "breakdowns": breakdowns,
+    }
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    if args.md_out:
+        Path(args.md_out).write_text(md, encoding="utf-8")
+    if not flags_byte_identical:
+        print("FAIL: shared model/weights cache changed output!", file=sys.stderr)
+        return 1
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 Item 5: Unload test (in-process + mallopt + helper process)
+# ---------------------------------------------------------------------------
+
+def cmd_unload_test(args) -> int:
+    def run_cmd(cmd: list[str], extra_env: dict | None = None) -> dict:
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Command failed ({cmd}):\n{proc.stderr}")
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    unload_cases = [
+        ("ours_default", args.our_lib, [], {}),
+        ("ours_mallopt", args.our_lib, ["--mallopt"], {}),
+        ("ours_1t1p_shared_mallopt", args.our_lib, ["--mallopt"],
+         {"SCREENAI_NUM_THREADS": "1", "SCREENAI_POOL_SIZE": "1", "SCREENAI_SHARED_MODEL": "1", "SCREENAI_SHARED_WEIGHTS_CACHE": "1"}),
+    ]
+    unload_results = []
+    for label, lib, extra_args, extra_env in unload_cases:
+        d = run_cmd([args.spike_unload, "unload", lib, args.model_dir, args.image] + extra_args, extra_env)
+        d["label"] = label
+        unload_results.append(d)
+
+    helper_results = []
+    helper_targets = [("ours", args.our_lib)]
+    if args.orig_lib and args.orig_lib != "NONE":
+        helper_targets.append(("orig", args.orig_lib))
+    for label, lib in helper_targets:
+        d = run_cmd([args.spike_unload, "helper", lib, args.model_dir, args.image])
+        d["label"] = label
+        helper_results.append(d)
+
+    md_lines = [
+        f"## Phase 1 Item 5 — Engine Unload & Helper-Process Test ({args.arch_label})",
+        "",
+        "### In-Process `UninitializeOCR()` + `malloc_trim(0)` + Re-Init",
+        "",
+        "| Case | Start | Init | Page 1 | After Uninit | After `malloc_trim(0)` | Re-init Page 2 | After Uninit2+Trim | Re-init Identical |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    all_reinit_ok = True
+    for r in unload_results:
+        m = r["mem"]
+        all_reinit_ok = all_reinit_ok and r["reinit_identical"]
+        md_lines.append(
+            f"| `{r['label']}` | {kb_to_mb(m['proc_start']['vm_rss_kb']):.1f} | "
+            f"{kb_to_mb(m['after_init']['vm_rss_kb']):.1f} | "
+            f"{kb_to_mb(m['after_page1']['vm_rss_kb']):.1f} | "
+            f"{kb_to_mb(m['after_uninit']['vm_rss_kb']):.1f} | "
+            f"**{kb_to_mb(m['after_malloc_trim']['vm_rss_kb']):.1f}** | "
+            f"{kb_to_mb(m['after_reinit_page2']['vm_rss_kb']):.1f} | "
+            f"{kb_to_mb(m['after_uninit2_trim']['vm_rss_kb']):.1f} | "
+            f"{'PASS' if r['reinit_identical'] else 'FAIL'} |"
+        )
+
+    md_lines.extend(
+        [
+            "",
+            "### Helper-Process Mode (`fork()` -> `PerformOCR` -> `_exit()`)",
+            "",
+            "| Library | Parent Before (MB) | Parent During (MB) | Child RSS / Peak HWM (MB) | Parent After Exit (MB) | Child OK |",
+            "|---|---:|---:|---|---:|---|",
+        ]
+    )
+    for h in helper_results:
+        m = h["mem"]
+        md_lines.append(
+            f"| `{h['label']}` | {kb_to_mb(m['parent_before']['vm_rss_kb']):.1f} | "
+            f"{kb_to_mb(m['parent_during']['vm_rss_kb']):.1f} | "
+            f"{kb_to_mb(h['child_rss_kb']):.1f} / {kb_to_mb(h['child_hwm_kb']):.1f} | "
+            f"**{kb_to_mb(m['parent_after']['vm_rss_kb']):.1f}** | "
+            f"{'PASS' if h['child_ok'] else 'FAIL'} |"
+        )
+    md = "\n".join(md_lines) + "\n"
+    print(md)
+
+    report = {
+        "arch": args.arch_label,
+        "unload": unload_results,
+        "helper": helper_results,
+        "all_reinit_identical": all_reinit_ok,
+    }
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    if args.md_out:
+        Path(args.md_out).write_text(md, encoding="utf-8")
+    if not all_reinit_ok:
+        print("FAIL: re-init after UninitializeOCR did not produce identical output!", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -960,6 +1410,7 @@ def main() -> int:
     p_w.add_argument("--out-json", required=True)
     p_w.add_argument("--edges", action="store_true")
     p_w.add_argument("--light", action="store_true")
+    p_w.add_argument("--save-lines", action="store_true")
 
     p_fw = sub.add_parser("_fallback_worker")
     p_fw.add_argument("--lib", required=True)
@@ -1002,6 +1453,37 @@ def main() -> int:
     p_b.add_argument("--json-out")
     p_b.add_argument("--md-out")
 
+    p_x = sub.add_parser("x64_compare")
+    p_x.add_argument("--orig-lib", required=True)
+    p_x.add_argument("--our-lib", required=True)
+    p_x.add_argument("--spike-unload", required=True)
+    p_x.add_argument("--model-dir", required=True)
+    p_x.add_argument("--testdata-dir", default="testdata")
+    p_x.add_argument("--pages-manifest", required=True)
+    p_x.add_argument("--runs", type=int, default=10)
+    p_x.add_argument("--json-out")
+    p_x.add_argument("--md-out")
+
+    p_m = sub.add_parser("mem_experiments")
+    p_m.add_argument("--spike-bench", required=True)
+    p_m.add_argument("--our-lib", required=True)
+    p_m.add_argument("--model-dir", required=True)
+    p_m.add_argument("--testdata-dir", default="testdata")
+    p_m.add_argument("--pages-manifest", required=True)
+    p_m.add_argument("--runs", type=int, default=10)
+    p_m.add_argument("--json-out")
+    p_m.add_argument("--md-out")
+
+    p_u = sub.add_parser("unload_test")
+    p_u.add_argument("--spike-unload", required=True)
+    p_u.add_argument("--our-lib", required=True)
+    p_u.add_argument("--orig-lib", default="NONE")
+    p_u.add_argument("--model-dir", required=True)
+    p_u.add_argument("--image", required=True)
+    p_u.add_argument("--arch-label", required=True)
+    p_u.add_argument("--json-out")
+    p_u.add_argument("--md-out")
+
     args = ap.parse_args()
     handlers = {
         "_worker": cmd_worker,
@@ -1010,6 +1492,9 @@ def main() -> int:
         "fallback": cmd_fallback,
         "filesets": cmd_filesets,
         "bench": cmd_bench,
+        "x64_compare": cmd_x64_compare,
+        "mem_experiments": cmd_mem_experiments,
+        "unload_test": cmd_unload_test,
     }
     return handlers[args.cmd](args)
 
