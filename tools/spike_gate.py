@@ -248,15 +248,20 @@ def load_c_api(lib_path: str, model_dir: str, light_mode: bool = False):
     if light_mode:
         S.SetOCRLightMode(True)
 
+    print(f"[load_c_api] calling InitOCRUsingCallback on {lib_path}", file=sys.stderr, flush=True)
     t0 = time.perf_counter()
     ok = S.InitOCRUsingCallback()
     init_ms = (time.perf_counter() - t0) * 1000.0
+    print(f"[load_c_api] InitOCRUsingCallback -> {ok} ({init_ms:.1f} ms)", file=sys.stderr, flush=True)
     if not ok:
         raise RuntimeError(f"InitOCRUsingCallback failed for {lib_path}")
 
-    major = ctypes.c_uint32(0)
-    minor = ctypes.c_uint32(0)
-    S.GetLibraryVersion(ctypes.byref(major), ctypes.byref(minor))
+    ver_str = "unknown"
+    if hasattr(S, "GetLibraryVersion"):
+        major = ctypes.c_uint32(0)
+        minor = ctypes.c_uint32(0)
+        S.GetLibraryVersion(ctypes.byref(major), ctypes.byref(minor))
+        ver_str = f"{major.value}.{minor.value:02d}"
 
     def perform(data: bytes, w: int, h: int, ct: int):
         b = SkBitmap(
@@ -278,7 +283,7 @@ def load_c_api(lib_path: str, model_dir: str, light_mode: bool = False):
     meta = {
         "init_ms": round(init_ms, 2),
         "max_dim": int(S.GetMaxImageDimension()),
-        "version": f"{major.value}.{minor.value:02d}",
+        "version": ver_str,
     }
     return S, perform, meta, (size_cb, content_cb)
 
@@ -1203,6 +1208,57 @@ def cmd_mem_experiments(args) -> int:
                     "peak_hwm_mb": kb_to_mb(m["steady_state"]["vm_hwm_kb"]),
                 }
             )
+
+    # Also measure Base + Jpan only (realistic Android per-language pack: no accidental loading of Beng/Cyrl/Grek/Hani/Kore).
+    jpan_only_rows = []
+    with tempfile.TemporaryDirectory(prefix="spike_jpan_only_") as td:
+        jp_dir = Path(td) / "models_jpan_only"
+        static_mp = parse_multipass_config(Path(args.model_dir))
+        keep_files = {
+            "aksara/aksara_page_layout_analysis_rpn_gro_2024_q4.binarypb",
+            "gocr/gocr_models/detection/gocr_group_rpn_text_detection_config_2024_q4_chrome.binarypb",
+            "gocr/gocr_models/detection/gocr_group_rpn_text_detection_model_2024_q4.tflite",
+            MULTIPASS_CONFIG,
+            "gocr/gocr_models/line_recognition_mobile_convnext320_omni/tflite_langid.tflite",
+            "gocr/layout/cluster_sort/model_v2.tflite",
+        }
+        keep_files.update(static_mp["scripts"]["und"]["files"].keys())
+        keep_files.update(static_mp["scripts"]["Jpan"]["files"].keys())
+        for rel in keep_files:
+            src = Path(args.model_dir) / rel
+            if src.exists():
+                dst = jp_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(src.resolve(), dst)
+        for t_name, t_env in thread_configs:
+            env = os.environ.copy()
+            for k in ("SCREENAI_NUM_THREADS", "SCREENAI_POOL_SIZE", "SCREENAI_SHARED_MODEL",
+                      "SCREENAI_SHARED_WEIGHTS_CACHE", "SCREENAI_MALLOPT", "SCREENAI_MEM_BREAKDOWN"):
+                env.pop(k, None)
+            env.update(t_env)
+            env["SCREENAI_SHARED_MODEL"] = "1"
+            env["SCREENAI_SHARED_WEIGHTS_CACHE"] = "1"
+            cmd = [args.spike_bench, str(jp_dir), "0", str(args.runs)] + ja_images
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"jpan_only failed ({t_name}):\n{proc.stderr}")
+            d = json.loads(proc.stdout.strip().splitlines()[-1])
+            m = d["mem"]
+            jpan_only_rows.append(
+                {
+                    "threading": t_name,
+                    "flags": "jpan_pack_only+shared_both",
+                    "cold_init_ms": d["cold_init_ms"],
+                    "first_page_ms": d["first_page_ms"],
+                    "median_page_ms": d["median_page_ms"],
+                    "rss_start_mb": kb_to_mb(m["after_start"]["vm_rss_kb"]),
+                    "rss_init_mb": kb_to_mb(m["after_init"]["vm_rss_kb"]),
+                    "rss_first_mb": kb_to_mb(m["after_first_page"]["vm_rss_kb"]),
+                    "rss_steady_mb": kb_to_mb(m["steady_state"]["vm_rss_kb"]),
+                    "peak_hwm_mb": kb_to_mb(m["steady_state"]["vm_hwm_kb"]),
+                }
+            )
+    exp_rows.extend(jpan_only_rows)
 
     # 4c: Detailed memory breakdown of und vs Jpan pool vs lm_compact_fst vs invoke vs beam search.
     breakdowns = {}
