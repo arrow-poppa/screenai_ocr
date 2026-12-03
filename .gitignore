@@ -12,9 +12,17 @@
 !/screenai/
 !/testdata/
 !/third_party/
+!/bench/
 
 # C++: sources only (build trees are local)
 /cpp/build*/
+
+# Android bench app: sources only (build outputs and generated CI assets are untracked)
+/bench/android/.gradle/
+/bench/android/local.properties
+/bench/android/**/build/
+/bench/android/app/src/main/jniLibs/
+/bench/android/app/src/main/assets/
 
 # third_party: only the vendored Eigen subset, stb and the generated VisualAnnotation bindings; TensorFlow Lite,
 # XNNPACK and their builds are fetched/built locally (see README.md)

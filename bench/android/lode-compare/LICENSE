@@ -1,0 +1,26 @@
+GNU GENERAL PUBLIC LICENSE
+Version 3, 29 June 2007
+
+Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>
+Everyone is permitted to copy and distribute verbatim copies of this license
+document, but changing it is not allowed.
+
+This Gradle module (`bench/android/lode-compare/`) is licensed under the GNU
+General Public License v3.0 or later (SPDX-License-Identifier: GPL-3.0-or-later).
+
+Attribution:
+Portions of this module (`LodeSplitRegistry.java`, `OnDeviceEngineNativeApi.java`,
+`lens_asset_init.cpp`, `LodeResponseParser.kt`, and runner-patching logic in
+`LodeBenchEngine.kt`) are derived from Chimahon's `chimahon-local-ocr` module
+(licensed under GPL-3.0-or-later).
+
+Full GPL-3.0 license text: https://www.gnu.org/licenses/gpl-3.0.txt
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License for more details.
