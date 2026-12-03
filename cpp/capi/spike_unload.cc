@@ -45,6 +45,7 @@ using ContentFn = void (*)(const char* relative_path, uint32_t size, char* buffe
 struct ScreenAiApi {
   void* handle = nullptr;
   void (*SetFileContentFunctions)(SizeFn, ContentFn) = nullptr;
+  void (*EnableDebugMode)() = nullptr;
   bool (*InitOCRUsingCallback)() = nullptr;
   void (*SetOCRLightMode)(bool) = nullptr;
   void (*UninitializeOCR)() = nullptr;
@@ -63,6 +64,7 @@ struct ScreenAiApi {
       return p;
     };
     SetFileContentFunctions = reinterpret_cast<decltype(SetFileContentFunctions)>(sym("SetFileContentFunctions"));
+    EnableDebugMode = reinterpret_cast<decltype(EnableDebugMode)>(dlsym(handle, "EnableDebugMode"));
     InitOCRUsingCallback = reinterpret_cast<decltype(InitOCRUsingCallback)>(sym("InitOCRUsingCallback"));
     SetOCRLightMode = reinterpret_cast<decltype(SetOCRLightMode)>(sym("SetOCRLightMode"));
     UninitializeOCR = reinterpret_cast<decltype(UninitializeOCR)>(sym("UninitializeOCR"));
@@ -79,8 +81,11 @@ std::string g_model_dir;
 uint32_t FileSizeCb(const char* rel) {
   std::string full = g_model_dir + "/" + rel;
   struct stat st {};
-  if (stat(full.c_str(), &st) != 0) return 0;
-  return static_cast<uint32_t>(st.st_size);
+  const uint32_t sz = (stat(full.c_str(), &st) == 0) ? static_cast<uint32_t>(st.st_size) : 0;
+  if (std::getenv("SPIKE_DEBUG_CB")) {
+    std::fprintf(stderr, "[cb] size(%s) -> %u\n", rel, sz);
+  }
+  return sz;
 }
 
 void FileContentCb(const char* rel, uint32_t size, char* buf) {
@@ -161,6 +166,7 @@ int ModeBench(int argc, char** argv) {
 
   ScreenAiApi api;
   if (!api.Load(lib_path)) return 1;
+  if (std::getenv("SPIKE_DEBUG_CB") && api.EnableDebugMode) api.EnableDebugMode();
   api.SetFileContentFunctions(FileSizeCb, FileContentCb);
   api.SetOCRLightMode(light);
   const auto t_init = std::chrono::steady_clock::now();
@@ -235,6 +241,7 @@ int ModeUnload(int argc, char** argv) {
 
   ScreenAiApi api;
   if (!api.Load(lib_path)) return 1;
+  if (std::getenv("SPIKE_DEBUG_CB") && api.EnableDebugMode) api.EnableDebugMode();
   api.SetFileContentFunctions(FileSizeCb, FileContentCb);
   api.SetOCRLightMode(false);
   if (!api.InitOCRUsingCallback()) return 1;

@@ -132,7 +132,7 @@ jobs:
   # ---------------------------------------------------------------------------
   build-tflite-mac-arm64:
     name: "Cache TFLite (mac-arm64)"
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -233,8 +233,8 @@ jobs:
   # Phase 1 Item 1: Correctness Gate A on macOS arm64 (macos-15)
   # ---------------------------------------------------------------------------
   mac-arm64-gate:
-    name: "A: Correctness Gate (macos-15 arm64)"
-    runs-on: macos-15
+    name: "A: Correctness Gate (macos-latest arm64)"
+    runs-on: macos-latest
     needs: [probe-cipd, build-tflite-mac-arm64]
     steps:
       - uses: actions/checkout@v4
@@ -549,17 +549,22 @@ jobs:
       - name: "Item 2: Original vs Ours x64 accuracy (CER + exact lines) & speed/RSS"
         run: |
           lscpu | grep -E "Model name|Flags" || true
-          echo "Smoke-testing original Linux x64 .so via C++ spike_unload bench (1 run):"
-          if ! "$PWD/cpp/build/spike_unload" bench \
+          echo "Smoke-testing original Linux x64 .so via C++ spike_unload bench (1 run, debug cb):"
+          if ! SPIKE_DEBUG_CB=1 "$PWD/cpp/build/spike_unload" bench \
             "${{ steps.fetch-models.outputs.orig_lib }}" \
             "${{ steps.fetch-models.outputs.model_dir }}" \
             0 1 /tmp/spike_pages/script_latn.png; then
-            echo "C++ smoke test failed; capturing gdb backtrace + faulting instruction:"
-            gdb -batch -ex run -ex "bt 15" -ex "x/5i \$rip" --args \
-              "$PWD/cpp/build/spike_unload" bench \
-              "${{ steps.fetch-models.outputs.orig_lib }}" \
-              "${{ steps.fetch-models.outputs.model_dir }}" \
-              0 1 /tmp/spike_pages/script_latn.png || true
+            echo "Original latest failed; testing version:153.05 (${{ needs.probe-cipd.outputs.linux_153_05_instance }}):"
+            if [ -n "${{ needs.probe-cipd.outputs.linux_153_05_instance }}" ]; then
+              rm -rf /tmp/screenai_models_153
+              mkdir -p /tmp/screenai_models_153
+              printf '%s %s\n' "${{ needs.probe-cipd.outputs.linux_pkg }}" "${{ needs.probe-cipd.outputs.linux_153_05_instance }}" \
+                | /tmp/cipd export -root /tmp/screenai_models_153 -ensure-file -
+              M153=$(dirname "$(find /tmp/screenai_models_153 -type d -name gocr | head -n 1)")
+              O153=$(find /tmp/screenai_models_153 -name 'libchromescreenai.so' | head -n 1)
+              SPIKE_DEBUG_CB=1 "$PWD/cpp/build/spike_unload" bench "$O153" "$M153" 0 1 /tmp/spike_pages/script_latn.png || true
+              rm -rf /tmp/screenai_models_153
+            fi
           fi
           python3 -I tools/spike_gate.py x64_compare \
             --orig-lib "${{ steps.fetch-models.outputs.orig_lib }}" \
