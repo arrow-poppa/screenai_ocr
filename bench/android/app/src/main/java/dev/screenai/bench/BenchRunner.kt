@@ -175,6 +175,7 @@ object BenchRunner {
         val modelDir = CipdRangeDownloader.modelsDir(context).absolutePath
         val installed = CipdRangeDownloader.installedScripts(context)
         val paddleReady = PaddleModelDownloader.areModelsPresent(context)
+        val indraReady = IndraModelDownloader.areModelsPresent(context)
         val allPages = loadPages(context)
 
         val euroLatn = allPages.filter { it.category == "euro_latn" }
@@ -260,6 +261,14 @@ object BenchRunner {
             dsmRow = runDsmStyleBench(context, euroLatn, euroCyrl + euroGrek, onProgress)
         }
 
+        val indraRows = ArrayList<EngineCompareRow>()
+        if (indraReady) {
+            onProgress("Running IndraOCR (3t) on ${euroAll.size} European pages...")
+            indraRows.add(runIndraBench(context, 3, "IndraOCR (3t)", euroAll, onProgress))
+            onProgress("Running IndraOCR (auto half cores=${autoThreads}t) on ${euroAll.size} European pages...")
+            indraRows.add(runIndraBench(context, autoThreads, "IndraOCR (auto half cores=${autoThreads}t)", euroAll, onProgress))
+        }
+
         val lodeDiags = ArrayList<LodePageDiag>()
         val lodeRow = if (LodeBenchEngine(context).isInstalled()) {
             onProgress("Running imported LODE on ${euroAll.size} European pages...")
@@ -269,15 +278,15 @@ object BenchRunner {
         }
 
         val switchPages = euroLatn.take(2)
-        val switchCloseAll = if (paddleReady && switchPages.size >= 2) {
+        val switchCloseAll = if ((paddleReady || indraReady) && switchPages.size >= 2) {
             onProgress("Running Engine-Switch test (close all + purge)...")
-            runEngineSwitchTest(context, modelDir, autoThreads, switchPages, keepMlKitOpen = false)
+            runEngineSwitchTest(context, modelDir, autoThreads, switchPages, paddleReady, indraReady, keepMlKitOpen = false)
         } else {
             emptyList()
         }
-        val switchKeepMlKit = if (paddleReady && switchPages.size >= 2) {
+        val switchKeepMlKit = if ((paddleReady || indraReady) && switchPages.size >= 2) {
             onProgress("Running Engine-Switch test (ML Kit kept open/cached)...")
-            runEngineSwitchTest(context, modelDir, autoThreads, switchPages, keepMlKitOpen = true)
+            runEngineSwitchTest(context, modelDir, autoThreads, switchPages, paddleReady, indraReady, keepMlKitOpen = true)
         } else {
             emptyList()
         }
@@ -292,6 +301,7 @@ object BenchRunner {
             manifest = modelManifest,
             installed = installed,
             paddleReady = paddleReady,
+            indraReady = indraReady,
             appStartMem = appStartMem,
             correctnessTotal = correctnessPages.size,
             macMatches = macMatches,
@@ -300,7 +310,7 @@ object BenchRunner {
             latinResults = latinResults,
             jaResults = jaResults,
             allowlistCompare = allowlistCompare,
-            engines = listOfNotNull(saScopedRow, saAllEnabledRow, mlKitRow) + paddleRows + listOfNotNull(dsmRow, lodeRow),
+            engines = listOfNotNull(saScopedRow, saAllEnabledRow, mlKitRow) + paddleRows + listOfNotNull(dsmRow) + indraRows + listOfNotNull(lodeRow),
             lodeDiags = lodeDiags,
             switchCloseAll = switchCloseAll,
             switchKeepMlKit = switchKeepMlKit,
@@ -745,8 +755,89 @@ object BenchRunner {
         )
     }
 
+    private suspend fun runIndraBench(
+        context: Context,
+        intraThreads: Int,
+        label: String,
+        pages: List<BenchPage>,
+        onProgress: (String) -> Unit,
+    ): EngineCompareRow {
+        System.gc()
+        delay(150)
+        val pssStart = MemoryMetrics.sampleSelf()
+
+        val engine = IndraOnnxEngine(context, intraThreads)
+        val tInit0 = System.nanoTime()
+        engine.init()
+        val initMs = (System.nanoTime() - tInit0) / 1e6
+        val pssAfterInit = MemoryMetrics.sampleSelf()
+
+        var peak = pssAfterInit
+        var pssFirst = pssAfterInit
+        val sampler = CoroutineScope(Dispatchers.Default).launch {
+            while (isActive) {
+                val s = MemoryMetrics.sampleSelf()
+                if (s.totalPssKb > peak.totalPssKb) peak = s
+                delay(50)
+            }
+        }
+
+        val times = ArrayList<Double>(pages.size)
+        val perLang = LinkedHashMap<String, MutableList<Double>>()
+        try {
+            for ((i, page) in pages.withIndex()) {
+                val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
+                val t0 = System.nanoTime()
+                val lines = try {
+                    engine.recognize(bmp)
+                } finally {
+                    bmp.recycle()
+                }
+                val ms = (System.nanoTime() - t0) / 1e6
+                times.add(ms)
+
+                val s = MemoryMetrics.sampleSelf()
+                if (i == 0) pssFirst = s
+                if (s.totalPssKb > peak.totalPssKb) peak = s
+                if (page.groundTruth.isNotEmpty()) {
+                    perLang.getOrPut(page.lang) { ArrayList() }.add(
+                        CerUtils.cer(page.groundTruth, lines.joinToString("")) * 100.0
+                    )
+                }
+                onProgress("$label: ${i + 1}/${pages.size} (${"%.0f".format(Locale.US, ms)} ms)")
+            }
+        } finally {
+            sampler.cancel()
+        }
+
+        engine.closeSessionsOnly()
+        System.gc()
+        delay(150)
+        val pssAfterCloseOnly = MemoryMetrics.sampleSelf()
+
+        ScreenAiNative.nativeMalloptPurge()
+        System.gc()
+        delay(150)
+        val pssAfterPurge = MemoryMetrics.sampleSelf()
+
+        return EngineCompareRow(
+            engineName = label,
+            threadsLabel = "$intraThreads intra-op / 1 inter-op",
+            initMs = initMs,
+            firstPageMs = times.firstOrNull() ?: 0.0,
+            medianPageMs = medianOf(times),
+            pssStart = pssStart,
+            pssAfterInit = pssAfterInit,
+            pssAfterFirst = pssFirst,
+            pssPeak = peak,
+            pssAfterCloseOnly = pssAfterCloseOnly,
+            pssAfterUnload = pssAfterPurge,
+            perLangCerPct = perLang.mapValues { it.value.average() },
+        )
+    }
+
     /**
-     * Engine-switch test in a single process: ScreenAI -> ML Kit -> Paddle -> ScreenAI (2 euro pages each).
+     * Engine-switch test in a single process: ScreenAI -> ML Kit -> Paddle -> Indra -> ScreenAI (2 euro pages each).
      * When [keepMlKitOpen] is true, ML Kit stays open/cached across the switch (DSM pattern).
      */
     private suspend fun runEngineSwitchTest(
@@ -754,9 +845,11 @@ object BenchRunner {
         modelDir: String,
         perfCores: Int,
         pages: List<BenchPage>,
+        paddleReady: Boolean,
+        indraReady: Boolean,
         keepMlKitOpen: Boolean,
     ): List<EngineSwitchStep> {
-        val steps = ArrayList<EngineSwitchStep>(4)
+        val steps = ArrayList<EngineSwitchStep>(5)
         var cachedMlKit: MlKitBenchEngine? = null
 
         suspend fun sampleRun(label: String, runBlock: suspend () -> Unit, closeBlock: () -> Unit, purgeBlock: () -> Unit) {
@@ -830,27 +923,50 @@ object BenchRunner {
         )
 
         // Step 3: Paddle ONNX (3t)
-        var paddleRef: PaddleOnnxEngine? = null
-        sampleRun(
-            label = "3. Paddle ONNX (3t)",
-            runBlock = {
-                val pad = PaddleOnnxEngine(context, 3)
-                paddleRef = pad
-                for (p in pages) {
-                    val bmp = decodeAssetBitmap(context, "bench_pages/${p.file}")
-                    try { pad.recognize(bmp, p.script) } finally { bmp.recycle() }
-                }
-            },
-            closeBlock = {
-                paddleRef?.closeSessionsOnly()
-                paddleRef = null
-            },
-            purgeBlock = { ScreenAiNative.nativeMalloptPurge() },
-        )
+        if (paddleReady) {
+            var paddleRef: PaddleOnnxEngine? = null
+            sampleRun(
+                label = "3. Paddle ONNX (3t)",
+                runBlock = {
+                    val pad = PaddleOnnxEngine(context, 3)
+                    paddleRef = pad
+                    for (p in pages) {
+                        val bmp = decodeAssetBitmap(context, "bench_pages/${p.file}")
+                        try { pad.recognize(bmp, p.script) } finally { bmp.recycle() }
+                    }
+                },
+                closeBlock = {
+                    paddleRef?.closeSessionsOnly()
+                    paddleRef = null
+                },
+                purgeBlock = { ScreenAiNative.nativeMalloptPurge() },
+            )
+        }
 
-        // Step 4: ScreenAI again
+        // Step 4: IndraOCR (3t)
+        if (indraReady) {
+            var indraRef: IndraOnnxEngine? = null
+            sampleRun(
+                label = "4. IndraOCR (3t)",
+                runBlock = {
+                    val indra = IndraOnnxEngine(context, 3)
+                    indraRef = indra
+                    for (p in pages) {
+                        val bmp = decodeAssetBitmap(context, "bench_pages/${p.file}")
+                        try { indra.recognize(bmp) } finally { bmp.recycle() }
+                    }
+                },
+                closeBlock = {
+                    indraRef?.closeSessionsOnly()
+                    indraRef = null
+                },
+                purgeBlock = { ScreenAiNative.nativeMalloptPurge() },
+            )
+        }
+
+        // Step 5: ScreenAI again
         sampleRun(
-            label = "4. ScreenAI (${perfCores}t/${perfCores}p)",
+            label = "5. ScreenAI (${perfCores}t/${perfCores}p)",
             runBlock = {
                 ScreenAiNative.configureEnv(perfCores, perfCores, sharedModel = true, sharedWeightsCache = true, recBatch = 8, enabledScripts = "NONE")
                 ScreenAiNative.nativeInit(modelDir)
@@ -866,7 +982,6 @@ object BenchRunner {
             purgeBlock = { ScreenAiNative.nativeMalloptPurge() },
         )
 
-        // Clean up cached ML Kit after variant 2 completes
         cachedMlKit?.closeAndPurge()
         cachedMlKit = null
         return steps
@@ -1245,6 +1360,7 @@ object BenchRunner {
         manifest: ModelManifest,
         installed: Set<String>,
         paddleReady: Boolean,
+        indraReady: Boolean,
         appStartMem: MemSample,
         correctnessTotal: Int,
         macMatches: Int,
@@ -1259,11 +1375,11 @@ object BenchRunner {
         switchKeepMlKit: List<EngineSwitchStep>,
         isolation: IsolationResult,
     ): String = buildString {
-        appendLine("## ScreenAI × ML Kit × Paddle ONNX × LODE Android Bench Report (Stage 5F)")
+        appendLine("## ScreenAI × ML Kit × Paddle ONNX × IndraOCR × LODE Android Bench Report (Stage 5F)")
         appendLine("- **Device:** ${device.formatLine()}")
         appendLine("- **CPU topology:** ${device.cpu.formatLine()}")
         appendLine("- **ScreenAI lib:** `$libVer` (`arm64-v8a`), CIPD `${manifest.cipdPackage}` @ `${manifest.cipdVersion}` (`${manifest.cipdInstance}`)")
-        appendLine("- **Installed packs:** `base` (${"%.2f".format(Locale.US, manifest.base.totalBytes / 1048576.0)} MiB) + ${installed.sorted().joinToString(",").ifEmpty { "none" }} | Paddle ONNX: ${if (paddleReady) "ready" else "not downloaded"}")
+        appendLine("- **Installed packs:** `base` (${"%.2f".format(Locale.US, manifest.base.totalBytes / 1048576.0)} MiB) + ${installed.sorted().joinToString(",").ifEmpty { "none" }} | Paddle: ${if (paddleReady) "ready" else "missing"} | IndraOCR: ${if (indraReady) "ready" else "missing"}")
         appendLine("- **App start memory:** ${appStartMem.formatShort()}")
         if (hasMacHashes) {
             appendLine("- **Correctness (separate pass, $correctnessTotal pages):** `$linuxMatches/$correctnessTotal` byte-identical to `linux-arm64`, `$macMatches/$correctnessTotal` to `mac-arm64`")
@@ -1342,7 +1458,7 @@ object BenchRunner {
 
         if (switchCloseAll.isNotEmpty()) {
             appendLine()
-            appendLine("### Engine-Switch Test (ScreenAI -> ML Kit -> Paddle -> ScreenAI, 2 euro pages each)")
+            appendLine("### Engine-Switch Test (ScreenAI -> ML Kit -> Paddle -> Indra -> ScreenAI, 2 euro pages each)")
             appendLine("#### Variant 1: Close & Purge Every Engine on Switch")
             appendLine("| Step | Before Load | Peak (50 ms) | After Close | After Purge |")
             appendLine("| --- | ---: | ---: | ---: | ---: |")

@@ -7,6 +7,7 @@
     <string name="btn_download_all">Download all</string>
     <string name="btn_delete_all">Delete all</string>
     <string name="btn_download_paddle">Paddle models</string>
+    <string name="btn_download_indra">Indra models</string>
     <string name="btn_run_all">Run all</string>
     <string name="btn_copy">Copy results</string>
     <string name="btn_import_lode">Import LODE zip</string>
