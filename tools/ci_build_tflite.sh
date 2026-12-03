@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MPL-2.0
 # Builds (or restores cached) open-source TensorFlow Lite 2.21.0 with the exact README pins
-# and -ffp-contract=off for Linux (arm64 / amd64) or Android (arm64-v8a).
+# and -ffp-contract=off for Linux (arm64 / amd64), macOS (arm64), or Android (arm64-v8a).
 # Usage: tools/ci_build_tflite.sh <target> <tf_src_dir> <prebuilt_dir> [ndk_dir]
 set -euo pipefail
 
-TARGET="${1:?target required: linux-arm64 | linux-amd64 | android-arm64-v8a}"
+TARGET="${1:?target required: linux-arm64 | linux-amd64 | mac-arm64 | android-arm64-v8a}"
 TF_SRC_DIR="${2:?tf_src_dir required}"
 PREBUILT_DIR="${3:?prebuilt_dir required}"
 NDK_DIR="${4:-}"
@@ -62,7 +62,7 @@ CMAKE_ARGS=(
 )
 
 case "$TARGET" in
-  linux-arm64|linux-amd64)
+  linux-arm64|linux-amd64|mac-arm64)
     CMAKE_ARGS+=(
       -DCMAKE_C_COMPILER=clang
       -DCMAKE_CXX_COMPILER=clang++
@@ -73,7 +73,6 @@ case "$TARGET" in
       echo "ERROR: valid NDK_DIR required for android-arm64-v8a" >&2
       exit 1
     fi
-    # Cross-compiling TFLite requires a host flatc binary matching TF 2.21.0's flatbuffers version.
     FLATC_TAG=$(sed -n 's/.*GIT_TAG[[:space:]]\+\([^[:space:]]\+\).*/\1/p' \
       "$TF_SRC_DIR/tensorflow/lite/tools/cmake/modules/flatbuffers.cmake" | head -n 1)
     FLATC_TAG="${FLATC_TAG:-v25.9.23}"
@@ -106,43 +105,45 @@ ninja -C "$BUILD_DIR" tensorflow-lite
 
 echo "Staging clean prebuilt TFLite artifacts into $PREBUILT_DIR..."
 rm -rf "$PREBUILT_DIR"
-mkdir -p "$PREBUILT_DIR/lib" "$PREBUILT_DIR/flatbuffers" "$PREBUILT_DIR/abseil-cpp" \
-         "$PREBUILT_DIR/xnnpack" "$PREBUILT_DIR/pthreadpool-source"
+python3 - "$BUILD_DIR" "$WORK" "$PREBUILT_DIR" <<'PY'
+import os, re, shutil, sys
+from pathlib import Path
 
-# Copy all static archives (excluding test/benchmark libs), preserving relative paths.
-(
-  cd "$BUILD_DIR"
-  find . -name '*.a' \
-    ! -regex '.*\(gtest\|gmock\|benchmark\|tensorflow-src\|testdata\).*' \
-    -exec cp --parents {} "$PREBUILT_DIR/lib/" \;
-)
+build_dir = Path(sys.argv[1])
+work_dir = Path(sys.argv[2])
+out_dir = Path(sys.argv[3])
 
-# Copy required open-source headers expected by cpp/CMakeLists.txt.
-if [ -d "$BUILD_DIR/flatbuffers/include" ]; then
-  cp -a "$BUILD_DIR/flatbuffers/include" "$PREBUILT_DIR/flatbuffers/"
-elif [ -d "$BUILD_DIR/_deps/flatbuffers-src/include" ]; then
-  cp -a "$BUILD_DIR/_deps/flatbuffers-src/include" "$PREBUILT_DIR/flatbuffers/"
-else
-  echo "ERROR: flatbuffers/include not found in $BUILD_DIR" >&2
-  exit 1
-fi
+exclude_re = re.compile(r"(gtest|gmock|benchmark|tensorflow-src|testdata)")
+lib_out = out_dir / "lib"
+lib_out.mkdir(parents=True, exist_ok=True)
+count = 0
+for p in build_dir.rglob("*.a"):
+    rel = p.relative_to(build_dir)
+    if exclude_re.search(str(rel)):
+        continue
+    dst = lib_out / rel
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(p, dst)
+    count += 1
+assert count > 0, "No .a libraries found in TFLite build"
+print(f"Staged {count} static archives")
 
-ABSL_SRC=""
-if [ -d "$BUILD_DIR/abseil-cpp/absl" ]; then
-  ABSL_SRC="$BUILD_DIR/abseil-cpp"
-elif [ -d "$BUILD_DIR/_deps/abseil-cpp-src/absl" ]; then
-  ABSL_SRC="$BUILD_DIR/_deps/abseil-cpp-src"
-else
-  echo "ERROR: abseil-cpp/absl not found in $BUILD_DIR" >&2
-  exit 1
-fi
-(
-  cd "$ABSL_SRC"
-  find absl -type f \( -name '*.h' -o -name '*.inc' \) -exec cp --parents {} "$PREBUILT_DIR/abseil-cpp/" \;
-)
+fb_src = next((p for p in (build_dir / "flatbuffers/include", build_dir / "_deps/flatbuffers-src/include") if p.is_dir()), None)
+assert fb_src is not None, "flatbuffers/include not found"
+shutil.copytree(fb_src, out_dir / "flatbuffers/include")
 
-cp -a "$WORK/xnnpack/include" "$PREBUILT_DIR/xnnpack/"
-cp -a "$WORK/pthreadpool/include" "$PREBUILT_DIR/pthreadpool-source/"
+absl_root = next((p for p in (build_dir / "abseil-cpp", build_dir / "_deps/abseil-cpp-src") if (p / "absl").is_dir()), None)
+assert absl_root is not None, "abseil-cpp/absl not found"
+for p in (absl_root / "absl").rglob("*"):
+    if p.is_file() and p.suffix in (".h", ".inc"):
+        rel = p.relative_to(absl_root)
+        dst = out_dir / "abseil-cpp" / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, dst)
+
+shutil.copytree(work_dir / "xnnpack/include", out_dir / "xnnpack/include")
+shutil.copytree(work_dir / "pthreadpool/include", out_dir / "pthreadpool-source/include")
+PY
 
 touch "$PREBUILT_DIR/.complete"
 echo "Staged TFLite prebuilt size:"
