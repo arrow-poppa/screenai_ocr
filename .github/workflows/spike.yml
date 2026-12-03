@@ -32,6 +32,7 @@ jobs:
       linux_instance: ${{ steps.resolve.outputs.linux_instance }}
       mac_arm64_instance: ${{ steps.resolve.outputs.mac_arm64_instance }}
       mac_arm64_version: ${{ steps.resolve.outputs.mac_arm64_version }}
+      mac_arm64_153_05_instance: ${{ steps.resolve.outputs.mac_arm64_153_05_instance }}
       linux_153_05_instance: ${{ steps.resolve.outputs.linux_153_05_instance }}
       has_linux_arm64: ${{ steps.resolve.outputs.has_linux_arm64 }}
     steps:
@@ -110,11 +111,19 @@ jobs:
           done
           echo "linux_153_05_instance=$LINUX_153_05" >> "$GITHUB_OUTPUT"
 
+          MAC_153_05=""
+          if /tmp/cipd resolve "$MAC_PKG" -version "version:153.05" -json-output /tmp/res_mac_153.json 2>/dev/null; then
+            MAC_153_05=$(parse_cipd_id /tmp/res_mac_153.json)
+            echo "Resolved $MAC_PKG version:153.05 -> $MAC_153_05"
+          fi
+          echo "mac_arm64_153_05_instance=$MAC_153_05" >> "$GITHUB_OUTPUT"
+
           {
             echo "### Resolved CIPD Versions"
             echo "- \`$LINUX_PKG\` (latest): \`$LINUX_ID\`"
-            echo "- \`$MAC_PKG\` (latest): \`$MAC_ID\` (\`$MAC_VER\`)"
             echo "- \`$LINUX_PKG\` (\`version:153.05\`): \`${LINUX_153_05:-not found}\`"
+            echo "- \`$MAC_PKG\` (latest): \`$MAC_ID\` (\`$MAC_VER\`)"
+            echo "- \`$MAC_PKG\` (\`version:153.05\`): \`${MAC_153_05:-not found}\`"
             echo "- \`chromium/third_party/screen-ai/linux-arm64\`: unavailable (HTTP 404)"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -266,23 +275,25 @@ jobs:
           ninja -C cpp/build chromescreenai run_ocr bench_ocr spike_bench
           ls -lh cpp/build/libchromescreenai.so
 
-      - name: Fetch ScreenAI mac-arm64 package fresh from CIPD (ephemeral)
+      - name: Fetch ScreenAI mac-arm64 package fresh from CIPD (ephemeral, version:153.05)
         id: fetch-models
         run: |
           curl -fsSL "https://chrome-infra-packages.appspot.com/client?platform=mac-arm64&version=latest" -o /tmp/cipd
           chmod +x /tmp/cipd
           rm -rf /tmp/screenai_models
           mkdir -p /tmp/screenai_models
-          printf 'chromium/third_party/screen-ai/mac-arm64 %s\n' "${{ needs.probe-cipd.outputs.mac_arm64_instance }}" \
+          VER="${{ needs.probe-cipd.outputs.mac_arm64_153_05_instance }}"
+          VER="${VER:-${{ needs.probe-cipd.outputs.mac_arm64_instance }}}"
+          printf 'chromium/third_party/screen-ai/mac-arm64 %s\n' "$VER" \
             | /tmp/cipd export -root /tmp/screenai_models -ensure-file -
           MODEL_DIR=$(dirname "$(find /tmp/screenai_models -type d -name gocr | head -n 1)")
           ORIG_LIB=$(find /tmp/screenai_models -name 'libchromescreenai.*' | head -n 1)
-          echo "Discovered MODEL_DIR=$MODEL_DIR"
-          echo "Discovered ORIG_LIB=$ORIG_LIB"
+          echo "Using $VER -> MODEL_DIR=$MODEL_DIR ORIG_LIB=$ORIG_LIB"
           echo "model_dir=$MODEL_DIR" >> "$GITHUB_OUTPUT"
           echo "orig_lib=$ORIG_LIB" >> "$GITHUB_OUTPUT"
+          echo "used_ver=$VER" >> "$GITHUB_OUTPUT"
 
-      - name: "Gate A: Require byte-identical PerformOCR on all 96 testdata/ images (mac-arm64)"
+      - name: "Gate A: Require byte-identical PerformOCR on all 96 testdata/ images (mac-arm64, version:153.05)"
         run: |
           /tmp/venv/bin/python -I tools/spike_gate.py gate \
             --orig-lib "${{ steps.fetch-models.outputs.orig_lib }}" \
@@ -294,7 +305,7 @@ jobs:
             --md-out gate-mac-arm64.md
           {
             echo "### Mac arm64 CIPD Version"
-            echo "- \`chromium/third_party/screen-ai/mac-arm64\` @ \`${{ needs.probe-cipd.outputs.mac_arm64_instance }}\` (\`${{ needs.probe-cipd.outputs.mac_arm64_version }}\`)"
+            echo "- \`chromium/third_party/screen-ai/mac-arm64\` @ \`${{ steps.fetch-models.outputs.used_ver }}\` (\`version:153.05\`; latest was \`${{ needs.probe-cipd.outputs.mac_arm64_version }}\`)"
             echo ""
             cat gate-mac-arm64.md
           } >> "$GITHUB_STEP_SUMMARY"
