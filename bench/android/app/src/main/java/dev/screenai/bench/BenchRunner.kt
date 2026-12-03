@@ -242,10 +242,11 @@ object BenchRunner {
             emptyList()
         }
 
-        // 7. Primary Latin benchmark matrix (includes auto perfCores row + REC_BATCH configs)
+        // 7. Primary Latin benchmark matrix (auto + 4/3/2/1 + baseline + REC_BATCH configs)
         val latinConfigs = mutableListOf(
-            BenchConfig("auto (${perfCores}t/${perfCores}p) shared=on batch=8", perfCores, perfCores, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
+            BenchConfig("auto (freq=${perfCores}t/${perfCores}p) shared=on batch=8", perfCores, perfCores, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
             BenchConfig("4t/4p shared=on batch=8", 4, 4, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
+            BenchConfig("3t/3p shared=on batch=8", 3, 3, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
             BenchConfig("2t/2p shared=on batch=8", 2, 2, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
             BenchConfig("1t/1p shared=on batch=8", 1, 1, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
             BenchConfig("4t/4p shared=off batch=8 (base)", 4, 4, lightMode = false, shared = false, recBatch = 8, enabledScripts = "NONE"),

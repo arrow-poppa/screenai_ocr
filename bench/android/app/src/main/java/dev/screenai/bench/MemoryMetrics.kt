@@ -28,16 +28,22 @@ data class MemSample(
 data class CpuTopology(
     val totalCores: Int,
     val maxFreqKhzPerCore: List<Long?>,
+    val capacityPerCore: List<Long?>,
+    val cpuPartPerCore: List<String?>,
     val perfCoreCount: Int,
-    val usedFallback: Boolean,
+    val usedFreqFallback: Boolean,
+    val capacityRuleCount: Int?,
 ) {
     fun formatLine(): String {
-        val freqs = maxFreqKhzPerCore.mapIndexed { idx, khz ->
-            val mhz = if (khz != null && khz > 0L) "${khz / 1000L}MHz" else "?"
-            "cpu$idx=$mhz"
-        }.joinToString(", ")
-        val src = if (usedFallback) "fallback" else "cpufreq>=85%"
-        return "cores=$totalCores, perfCores=$perfCoreCount ($src) [$freqs]"
+        val perCore = (0 until totalCores).joinToString(", ") { i ->
+            val f = maxFreqKhzPerCore.getOrNull(i)?.takeIf { it > 0L }?.let { "${it / 1000L}MHz" } ?: "?"
+            val c = capacityPerCore.getOrNull(i)?.toString() ?: "?"
+            val p = cpuPartPerCore.getOrNull(i) ?: "?"
+            "cpu$i=$f/cap=$c/part=$p"
+        }
+        val freqSrc = if (usedFreqFallback) "fallback" else "cpufreq>=85%"
+        val capStr = capacityRuleCount?.toString() ?: "n/a"
+        return "cores=$totalCores, freqRule=$perfCoreCount ($freqSrc), capacityRule=$capStr (cpu_capacity>=85%) [$perCore]"
     }
 }
 
@@ -68,27 +74,77 @@ object MemoryMetrics {
     }
 
     /**
-     * Performance-core heuristic:
-     * Count cores whose `cpuinfo_max_freq` is within 15% of the fastest core, clamped to 1..4;
-     * fall back to 4 if there are 8+ cores, else half the cores (clamped to 1..4).
+     * Reads per-core cpufreq max, cpu_capacity, and /proc/cpuinfo CPU part.
+     * Computes both:
+     *  - freqRule (used for `auto` for now): cores with max freq >= 85% of fastest, clamped to 1..4
+     *    (fallback: 4 if >= 8 cores else cores/2, clamped to 1..4).
+     *  - capacityRule: cores with cpu_capacity >= 85% of max capacity, clamped to 1..4.
      */
     fun detectCpuTopology(): CpuTopology {
         val total = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
         val freqs = ArrayList<Long?>(total)
+        val caps = ArrayList<Long?>(total)
         for (i in 0 until total) {
             val khz = readLongFile("/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq")
                 ?: readLongFile("/sys/devices/system/cpu/cpu$i/cpufreq/scaling_max_freq")
             freqs.add(khz)
+            caps.add(readLongFile("/sys/devices/system/cpu/cpu$i/cpu_capacity"))
         }
-        val valid = freqs.filterNotNull().filter { it > 0L }
-        if (valid.isNotEmpty()) {
-            val fastest = valid.max()
+        val partsMap = parseCpuInfoParts()
+        val parts = (0 until total).map { partsMap[it] }
+
+        val validFreqs = freqs.filterNotNull().filter { it > 0L }
+        val freqRule: Int
+        val usedFallback: Boolean
+        if (validFreqs.isNotEmpty()) {
+            val fastest = validFreqs.max()
             val threshold = (fastest * 85L) / 100L
-            val perfCount = valid.count { it >= threshold }.coerceIn(1, 4)
-            return CpuTopology(total, freqs, perfCount, usedFallback = false)
+            freqRule = validFreqs.count { it >= threshold }.coerceIn(1, 4)
+            usedFallback = false
+        } else {
+            freqRule = (if (total >= 8) 4 else (total / 2)).coerceIn(1, 4)
+            usedFallback = true
         }
-        val fallback = (if (total >= 8) 4 else (total / 2)).coerceIn(1, 4)
-        return CpuTopology(total, freqs, fallback, usedFallback = true)
+
+        val validCaps = caps.filterNotNull().filter { it > 0L }
+        val capRule: Int? = if (validCaps.isNotEmpty()) {
+            val maxCap = validCaps.max()
+            val capThresh = (maxCap * 85L) / 100L
+            validCaps.count { it >= capThresh }.coerceIn(1, 4)
+        } else {
+            null
+        }
+
+        return CpuTopology(
+            totalCores = total,
+            maxFreqKhzPerCore = freqs,
+            capacityPerCore = caps,
+            cpuPartPerCore = parts,
+            perfCoreCount = freqRule,
+            usedFreqFallback = usedFallback,
+            capacityRuleCount = capRule,
+        )
+    }
+
+    private fun parseCpuInfoParts(): Map<Int, String> {
+        val out = HashMap<Int, String>()
+        try {
+            val f = File("/proc/cpuinfo")
+            if (!f.isFile || !f.canRead()) return out
+            var currentCpu = -1
+            f.forEachLine { line ->
+                val colon = line.indexOf(':')
+                if (colon <= 0) return@forEachLine
+                val key = line.substring(0, colon).trim().lowercase(Locale.US)
+                val valStr = line.substring(colon + 1).trim()
+                when (key) {
+                    "processor" -> currentCpu = valStr.toIntOrNull() ?: -1
+                    "cpu part" -> if (currentCpu >= 0) out[currentCpu] = valStr
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return out
     }
 
     private fun readLongFile(path: String): Long? = try {
@@ -98,7 +154,7 @@ object MemoryMetrics {
         null
     }
 
-    /** Device model, Android version, total RAM, ABI, and CPU frequencies (never serials or identifiers). */
+    /** Device model, Android version, total RAM, ABI, and CPU topology (never serials or identifiers). */
     fun deviceSummary(context: Context): DeviceSummary {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
