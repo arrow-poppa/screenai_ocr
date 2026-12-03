@@ -46,7 +46,7 @@ struct Config {
   std::vector<std::string> output_names;
   // TfliteModelPooledRunnerConfig: a pool of num_inference_threads interpreters (each with interpreter_num_threads
   // threads) that run the batches concurrently.
-  int pool_size = 1, interpreter_threads = 1;
+  int pool_size = 1, interpreter_threads = 1, batch_size = kBatch;
   bool base_dir_rtl = false;
   bool has_ctc_decoder = false;  // ctc_decoder_config with an LM: CtcBeamDecoder instead of greedy decoding
   bool has_confidence_scorer = false;
@@ -314,6 +314,7 @@ std::unique_ptr<ScriptRecognizer> ScriptRecognizer::Create(const Resources& res,
   // Opt-in overrides (unset leaves the shipped config values untouched).
   r->cfg_.pool_size = EnvPositiveInt("SCREENAI_POOL_SIZE", r->cfg_.pool_size);
   r->cfg_.interpreter_threads = EnvPositiveInt("SCREENAI_NUM_THREADS", r->cfg_.interpreter_threads);
+  r->cfg_.batch_size = EnvPositiveInt("SCREENAI_REC_BATCH", kBatch);
   const bool shared_model = EnvFlagEnabled("SCREENAI_SHARED_MODEL");
   const bool shared_weights = EnvFlagEnabled("SCREENAI_SHARED_WEIGHTS_CACHE");
   const std::string tag = r->cfg_.script_id.empty() ? config_file : r->cfg_.script_id;
@@ -455,14 +456,15 @@ std::vector<LineTensors> ScriptRecognizer::Run(const std::vector<GrayImage>& lin
   const int frames_per_chunk = kChunkInput / kFrameWidth;  // 42
   const int first_frame = kPad / kFrameWidth;              // 4
   std::vector<LineTensors> out(lines.size());
+  const int batch = std::max(1, cfg_.batch_size);
   // Batch inputs, then the invokes spread over the interpreter pool, then the outputs in batch order.
-  const size_t batch_bytes = static_cast<size_t>(kBatch) * kLineHeight * kChunkInput;
-  const size_t num_batches = (chunks.size() + kBatch - 1) / kBatch;
+  const size_t batch_bytes = static_cast<size_t>(batch) * kLineHeight * kChunkInput;
+  const size_t num_batches = (chunks.size() + static_cast<size_t>(batch) - 1) / static_cast<size_t>(batch);
   std::vector<std::vector<uint8_t>> inputs(num_batches, std::vector<uint8_t>(batch_bytes, 0));
   for (size_t b = 0; b < num_batches; b++) {
-    for (size_t j = 0; j < static_cast<size_t>(kBatch) && b * kBatch + j < chunks.size(); j++)
-      memcpy(inputs[b].data() + j * kLineHeight * kChunkInput, chunks[b * kBatch + j].data(),
-             chunks[b * kBatch + j].size());
+    for (size_t j = 0; j < static_cast<size_t>(batch) && b * static_cast<size_t>(batch) + j < chunks.size(); j++)
+      memcpy(inputs[b].data() + j * kLineHeight * kChunkInput, chunks[b * static_cast<size_t>(batch) + j].data(),
+             chunks[b * static_cast<size_t>(batch) + j].size());
     if (const char* dir = std::getenv("SCREENAI_REC_DUMP")) {  // debug: model input of every invoke
       static int seq = 0;
       char name[64];
@@ -482,7 +484,7 @@ std::vector<LineTensors> ScriptRecognizer::Run(const std::vector<GrayImage>& lin
   std::atomic<size_t> next_batch{0};
   std::atomic<bool> ok{true};
   auto worker = [&](TfliteModel* model) {
-    if (!model->Resize(0, {kBatch, kLineHeight, kChunkInput, 1}) || !model->AllocateTensors()) return void(ok = false);
+    if (!model->Resize(0, {batch, kLineHeight, kChunkInput, 1}) || !model->AllocateTensors()) return void(ok = false);
     for (size_t b; (b = next_batch.fetch_add(1)) < num_batches && ok;) {
       memcpy(model->input(0)->data.uint8, inputs[b].data(), batch_bytes);
       if (!model->Invoke()) return void(ok = false);
@@ -505,8 +507,8 @@ std::vector<LineTensors> ScriptRecognizer::Run(const std::vector<GrayImage>& lin
     for (std::thread& t : threads) t.join();
   }
   if (!ok) return {};
-  for (size_t b0 = 0; b0 < chunks.size(); b0 += kBatch) {
-    const std::map<std::string, Output>& batch_out = outputs[b0 / kBatch];
+  for (size_t b0 = 0; b0 < chunks.size(); b0 += static_cast<size_t>(batch)) {
+    const std::map<std::string, Output>& batch_out = outputs[b0 / static_cast<size_t>(batch)];
     auto tensor = [&](const char* name) -> const Output* {
       auto it = batch_out.find(name);
       return it == batch_out.end() ? nullptr : &it->second;
@@ -522,7 +524,7 @@ std::vector<LineTensors> ScriptRecognizer::Run(const std::vector<GrayImage>& lin
       const size_t n = t->data.size();
       d.v.resize(n);
       DequantizeDense(t->data.data(), n, t->scale, t->zero_point, d.v.data());
-      d.inner = static_cast<int>(n / (kBatch * frames_per_chunk));
+      d.inner = static_cast<int>(n / (static_cast<size_t>(batch) * frames_per_chunk));
       return d;
     };
     const char* names[] = {"symbol_left_offset", "symbol_right_offset", "symbol_top",
@@ -533,8 +535,8 @@ std::vector<LineTensors> ScriptRecognizer::Run(const std::vector<GrayImage>& lin
     for (int i = 0; i < 10; i++) d[i] = dense(names[i]);
     const Output* lt = tensor("decode_logits");
     const int C = lt->last_dim;
-    for (int j = 0; j < kBatch && b0 + j < chunks.size(); j++) {
-      const ChunkRef& r = refs[b0 + j];
+    for (int j = 0; j < batch && b0 + static_cast<size_t>(j) < chunks.size(); j++) {
+      const ChunkRef& r = refs[b0 + static_cast<size_t>(j)];
       LineTensors& L = out[r.line];
       const int nf = (r.width + kFrameWidth - 1) / kFrameWidth;
       for (int f = 0; f < nf; f++) {
@@ -550,8 +552,8 @@ std::vector<LineTensors> ScriptRecognizer::Run(const std::vector<GrayImage>& lin
       }
     }
     // gated heads: keep the raw per-frame activations until all chunks of the line are merged
-    for (int j = 0; j < kBatch && b0 + j < chunks.size(); j++) {
-      const ChunkRef& r = refs[b0 + j];
+    for (int j = 0; j < batch && b0 + static_cast<size_t>(j) < chunks.size(); j++) {
+      const ChunkRef& r = refs[b0 + static_cast<size_t>(j)];
       LineTensors& L = out[r.line];
       const int nf = (r.width + kFrameWidth - 1) / kFrameWidth;
       for (int h = 0; h < 3; h++) {
@@ -881,6 +883,29 @@ std::unique_ptr<LineRecognizer> LineRecognizer::Create(const Resources& res) {
     }
   }
   if (!r->config_files_.count(r->default_key_)) return nullptr;
+  // Opt-in runtime script allowlist (download != load): when SCREENAI_ENABLED_SCRIPTS is set,
+  // secondary recognizers outside the comma-separated allowlist are never loaded and fall back
+  // identically to missing files. Empty / "NONE" / "base" enables only the default ("und") pass.
+  if (const char* allow = std::getenv("SCREENAI_ENABLED_SCRIPTS")) {
+    r->has_script_allowlist_ = true;
+    const std::string spec(allow);
+    size_t p = 0;
+    while (p <= spec.size()) {
+      size_t q = spec.find(',', p);
+      if (q == std::string::npos) q = spec.size();
+      size_t a = p, b = q;
+      while (a < b && std::isspace(static_cast<unsigned char>(spec[a]))) a++;
+      while (b > a && std::isspace(static_cast<unsigned char>(spec[b - 1]))) b--;
+      if (b > a) {
+        const std::string tok = spec.substr(a, b - a);
+        if (tok != "NONE" && tok != "none" && tok != "base" && tok != "BASE") {
+          r->enabled_scripts_.insert(tok);
+        }
+      }
+      if (q == spec.size()) break;
+      p = q + 1;
+    }
+  }
   // Language ID is optional, as in the original: without a loadable model, lines get no language from it.
   r->langid_ = LanguageIdentifier::Create(res);
   if (!r->Get(r->default_key_)) return nullptr;
@@ -888,6 +913,9 @@ std::unique_ptr<LineRecognizer> LineRecognizer::Create(const Resources& res) {
 }
 
 rec::ScriptRecognizer* LineRecognizer::Get(const std::string& key) {
+  if (has_script_allowlist_ && key != default_key_ && !enabled_scripts_.count(key)) {
+    return nullptr;
+  }
   auto it = recognizers_.find(key);
   if (it != recognizers_.end()) return it->second.get();
   auto f = config_files_.find(key);

@@ -369,6 +369,108 @@ def make_script_page(out_path: Path, font_obj, title_lines: list[str], rtl: bool
     img.save(out_path)
 
 
+def make_euro_prose_page(out_path: Path, font_obj, title: str, paragraphs: list[list[str]], caption: list[str] | None = None, long_side: int = 1600) -> str:
+    h = long_side
+    w = int(round(long_side * 0.72))
+    img = Image.new("RGB", (w, h), (252, 251, 248))
+    draw = ImageDraw.Draw(img)
+    title_font = ImageFont.truetype(font_obj.path, size=40, index=getattr(font_obj, "index", 0))
+    body_font = ImageFont.truetype(font_obj.path, size=28, index=getattr(font_obj, "index", 0))
+    cap_font = ImageFont.truetype(font_obj.path, size=20, index=getattr(font_obj, "index", 0))
+
+    gt: list[str] = []
+    x = 76
+    y = 72
+    draw.text((x, y), title, font=title_font, fill=(18, 18, 22))
+    gt.append(title)
+    y += 66
+    draw.line([(x, y), (w - x, y)], fill=(170, 170, 175), width=2)
+    y += 28
+
+    for para in paragraphs:
+        for line in para:
+            draw.text((x, y), line, font=body_font, fill=(22, 22, 24))
+            gt.append(line)
+            y += 40
+        y += 22
+
+    if caption:
+        y = max(y + 24, h - 180)
+        draw.rectangle([x, y - 12, w - x, y + len(caption) * 30 + 16], fill=(242, 242, 240), outline=(165, 165, 170), width=2)
+        cy = y + 4
+        for line in caption:
+            draw.text((x + 18, cy), line, font=cap_font, fill=(35, 35, 40))
+            gt.append(line)
+            cy += 30
+
+    img.save(out_path, "PNG")
+    return "\n".join(gt)
+
+
+def make_euro_twocol_page(out_path: Path, font_obj, title: str, left_lines: list[str], right_lines: list[str], long_side: int = 1600) -> str:
+    h = long_side
+    w = int(round(long_side * 0.75))
+    img = Image.new("RGB", (w, h), (253, 252, 250))
+    draw = ImageDraw.Draw(img)
+    title_font = ImageFont.truetype(font_obj.path, size=38, index=getattr(font_obj, "index", 0))
+    body_font = ImageFont.truetype(font_obj.path, size=24, index=getattr(font_obj, "index", 0))
+
+    gt: list[str] = []
+    margin = 64
+    y = 64
+    draw.text((margin, y), title, font=title_font, fill=(15, 15, 20))
+    gt.append(title)
+    y += 60
+    draw.line([(margin, y), (w - margin, y)], fill=(150, 150, 155), width=2)
+    y += 28
+
+    mid = w // 2
+    draw.line([(mid, y), (mid, h - 80)], fill=(200, 200, 205), width=2)
+
+    yl = y
+    for line in left_lines:
+        draw.text((margin, yl), line, font=body_font, fill=(20, 20, 24))
+        gt.append(line)
+        yl += 38
+
+    yr = y
+    for line in right_lines:
+        draw.text((mid + 28, yr), line, font=body_font, fill=(20, 20, 24))
+        gt.append(line)
+        yr += 38
+
+    img.save(out_path, "PNG")
+    return "\n".join(gt)
+
+
+def make_euro_novel_page(out_path: Path, font_obj, title: str, panels: list[tuple[tuple[int, int, int, int], list[str], bool]], long_side: int = 1600) -> str:
+    h = long_side
+    w = int(round(long_side * 0.72))
+    img = Image.new("RGB", (w, h), (236, 236, 238))
+    draw = ImageDraw.Draw(img)
+    title_font = ImageFont.truetype(font_obj.path, size=32, index=getattr(font_obj, "index", 0))
+    body_font = ImageFont.truetype(font_obj.path, size=26, index=getattr(font_obj, "index", 0))
+
+    gt: list[str] = []
+    draw.rectangle([40, 36, w - 40, h - 36], fill=(246, 246, 246), outline=(40, 40, 45), width=4)
+    draw.text((68, 56), title, font=title_font, fill=(20, 20, 25))
+    gt.append(title)
+
+    for (x0, y0, x1, y1), lines, is_bubble in panels:
+        if is_bubble:
+            draw.rounded_rectangle([x0, y0, x1, y1], radius=36, fill=(255, 255, 255), outline=(30, 30, 35), width=3)
+        else:
+            draw.rectangle([x0, y0, x1, y1], fill=(252, 250, 242), outline=(60, 60, 65), width=3)
+        ty = y0 + 28
+        for line in lines:
+            draw.text((x0 + 28, ty), line, font=body_font, fill=(15, 15, 18))
+            gt.append(line)
+            ty += 38
+
+    img.save(out_path, "PNG")
+    return "\n".join(gt)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Generate synthetic OCR test pages for the spike.")
     ap.add_argument("--out-dir", required=True, help="Output directory for generated PNGs")
@@ -385,11 +487,346 @@ def main() -> int:
     sans_kr = load_font(all_fonts, ["NotoSansCJK-Regular.ttc", "NotoSansKR-Regular", "NotoSansCJK"], 44, "kr")
     sans_sc = load_font(all_fonts, ["NotoSansCJK-Regular.ttc", "NotoSansSC-Regular", "NotoSansCJK"], 44, "sc")
     sans_latn = load_font(all_fonts, ["NotoSans-Regular.ttf", "DejaVuSans.ttf"], 32)
+    serif_latn = load_font(all_fonts, ["NotoSerif-Regular.ttf", "NotoSans-Regular.ttf", "DejaVuSerif.ttf"], 32)
     sans_arab = load_font(all_fonts, ["NotoSansArabic-Regular.ttf", "NotoNaskhArabic-Regular.ttf", "DejaVuSans.ttf"], 44)
     sans_deva = load_font(all_fonts, ["NotoSansDevanagari-Regular.ttf", "NotoSerifDevanagari-Regular.ttf"], 44)
     sans_thai = load_font(all_fonts, ["NotoSansThai-Regular.ttf", "NotoSerifThai-Regular.ttf"], 44)
 
-    manifest = {"raqm": raqm_ok, "bench": {}, "scripts": {}, "ground_truth": {}}
+    manifest = {"raqm": raqm_ok, "bench": {}, "euro": {}, "scripts": {}, "ground_truth": {}, "pages": []}
+
+    def record_page(path: Path, category: str, lang: str, script: str, layout: str, gt_text: str):
+        with Image.open(path) as im:
+            pw, ph = im.size
+        manifest["ground_truth"][str(path)] = gt_text
+        manifest["pages"].append({
+            "file": path.name,
+            "category": category,
+            "lang": lang,
+            "script": script,
+            "layout": layout,
+            "width": pw,
+            "height": ph,
+            "ground_truth": gt_text,
+        })
+
+    # 1. Primary European Latin pages (PT, ES, FR, DE, IT, PL+Nordic) with rich diacritics & realistic layouts.
+    euro_latn_files = []
+
+    p_pt = out_dir / "euro_latn_pt_prose.png"
+    gt_pt = make_euro_prose_page(
+        p_pt,
+        serif_latn,
+        "Crônica da Estação — Edição de Outono",
+        [
+            [
+                "Na manhã de sábado, a névoa cobria o coração da cidade antiga.",
+                "As estações ferroviárias guardavam histórias de viagens longínquas,",
+                "cartões-postais amarelados e anotações feitas à mão com precisão.",
+            ],
+            [
+                "«Não há solução mágica — disse o técnico —, porém a medição",
+                "contínua garante ótima precisão em dispositivos móveis offline.»",
+                "Atenção especial foi dada a acentuação: ç, ã, õ, é, ê, à, ó, ú…",
+            ],
+            [
+                "Além disso, a comparação entre motores locais avalia latência,",
+                "memória máxima e taxa de erro em parágrafos densos de leitura.",
+                "Após a execução, os modelos podem ser descarregados com segurança.",
+            ],
+        ],
+        caption=[
+            "Nota técnica: avaliação em português brasileiro e europeu (ç, ã, õ, ê, à, —, …).",
+            "Fonte livre Noto Serif; imagem gerada sinteticamente para validação de OCR local.",
+        ],
+    )
+    record_page(p_pt, "euro_latn", "pt", "Latn", "prose", gt_pt)
+    euro_latn_files.append(str(p_pt))
+
+    p_es = out_dir / "euro_latn_es_twocol.png"
+    gt_es = make_euro_twocol_page(
+        p_es,
+        sans_latn,
+        "Crónica de Ingeniería — Dos Columnas",
+        [
+            "En el diseño de lectores digitales,",
+            "la nitidez tipográfica resulta clave.",
+            "¡Qué difícil era leer páginas con",
+            "diacríticos pequeños años atrás!",
+            "Palabras como «pingüino», «niño»,",
+            "«canción», «árbol» y «vergüenza»",
+            "ponen a prueba cada modelo óptico.",
+            "¿Cómo medir el rendimiento real?",
+            "Se registran milisegundos por hoja,",
+            "memoria residente y tasa de error.",
+            "Cada párrafo mantiene puntuación:",
+            "comillas «españolas», guión — y …",
+        ],
+        [
+            "La descarga modular permite elegir",
+            "únicamente los alfabetos necesarios.",
+            "El conjunto base cubre el alfabeto",
+            "latino completo sin archivos extra.",
+            "Así se ahorran decenas de megabytes",
+            "en teléfonos con poca memoria RAM.",
+            "Cuando el usuario cierra el lector,",
+            "el motor libera casi toda la memoria",
+            "mediante purga explícita del heap.",
+            "Esta prueba en dos columnas valida",
+            "el orden de lectura y la precisión",
+            "sobre texto español auténtico.",
+        ],
+    )
+    record_page(p_es, "euro_latn", "es", "Latn", "two_column", gt_es)
+    euro_latn_files.append(str(p_es))
+
+    p_fr = out_dir / "euro_latn_fr_novel.png"
+    gt_fr = make_euro_novel_page(
+        p_fr,
+        sans_latn,
+        "Chapitre IV — L'Écho du Crépuscule",
+        [
+            (
+                (70, 120, 1080, 310),
+                [
+                    "À l'aube, les cloches résonnaient déjà sur la place déserte.",
+                    "L'œuvre ancienne reposait près de la fenêtre, éclairée d'une",
+                    "lueur pâle — comme un secret oublié depuis des décennies…",
+                ],
+                False,
+            ),
+            (
+                (90, 350, 660, 580),
+                [
+                    "« Es-tu sûr qu'elle reviendra",
+                    "avant midi ? demanda Hélène.",
+                    "Le train d'Orléans n'attend",
+                    "jamais les retardataires ! »",
+                ],
+                True,
+            ),
+            (
+                (440, 620, 1060, 850),
+                [
+                    "« Ne t'inquiète pas, répondit",
+                    "François d'un ton apaisé.",
+                    "J'ai vérifié l'horaire : où",
+                    "qu'elle soit, elle réussira. »",
+                ],
+                True,
+            ),
+            (
+                (80, 900, 1070, 1140),
+                [
+                    "Sous les voûtes de pierre, le cœur battant, ils écoutèrent",
+                    "l'annonce résonner : « Voie nº 3, départ imminent pour",
+                    "Besançon, Chambéry et Genève — veuillez fermer les portes. »",
+                ],
+                False,
+            ),
+            (
+                (160, 1190, 980, 1420),
+                [
+                    "« Cette fois-ci, c'est le bon départ !",
+                    "Prends ton cahier, tes lunettes et",
+                    "n'oublie surtout pas la clé d'or… »",
+                ],
+                True,
+            ),
+        ],
+    )
+    record_page(p_fr, "euro_latn", "fr", "Latn", "novel_bubbles", gt_fr)
+    euro_latn_files.append(str(p_fr))
+
+    p_de = out_dir / "euro_latn_de_caption.png"
+    gt_de = make_euro_prose_page(
+        p_de,
+        serif_latn,
+        "Überblick: Lokale Texterkennung auf Mobilgeräten",
+        [
+            [
+                "Die zuverlässige Erkennung deutschsprachiger Texte verlangt",
+                "große Sorgfalt bei Umlauten (ä, ö, ü, Ä, Ö, Ü) und beim Eszett (ß).",
+                "Begriffe wie „Straße“, „Größe“, „Übung“ und „Maßnahme“ erscheinen",
+                "in nahezu jedem Roman, Fachartikel oder Nachrichtenbericht.",
+            ],
+            [
+                "Ein schlankes Modell reduziert nicht nur den Speicherverbrauch,",
+                "sondern verkürzt auch die Ladezeit — selbst auf älteren Geräten.",
+                "Durch gezielte Stapelgrößen lässt sich der Spitzenbedarf spürbar",
+                "senken, ohne die Genauigkeit der Zeichenerkennung zu gefährden…",
+            ],
+            [
+                "Besonders bei Fußnoten und Bildunterschriften mit kleiner Schrift",
+                "zeigt sich, wie stabil Detektor und Erkenner zusammenarbeiten.",
+            ],
+        ],
+        caption=[
+            "Abb. 1: Kleine Bildunterschrift — „Qualitätsprüfung für ä, ö, ü, ß, Ä, Ö, Ü und Gedankenstrich —“.",
+            "Hinweis: Messung der Zeichenfehlerrate (CER) bei 20 px Schriftgröße und voller Seitenauflösung.",
+            "Quelle: Synthetische Testseite mit OFL-Schriftart (Noto Serif), ohne urheberrechtliches Material.",
+        ],
+    )
+    record_page(p_de, "euro_latn", "de", "Latn", "caption", gt_de)
+    euro_latn_files.append(str(p_de))
+
+    p_it = out_dir / "euro_latn_it_prose.png"
+    gt_it = make_euro_prose_page(
+        p_it,
+        serif_latn,
+        "Appunti sulla Lettura Digitale — Città e Memorie",
+        [
+            [
+                "Nel pomeriggio d'autunno la biblioteca era silenziosa e luminosa.",
+                "Perché conservare così tante edizioni tascabili? «È una questione",
+                "di memoria e qualità — rispose l'archivista —, nulla va perduto.»",
+            ],
+            [
+                "Le vocali accentate italiane (à, è, é, ì, ò, ù) determinano spesso",
+                "il significato esatto della frase: città, caffè, perché, lunedì,",
+                "però, virtù, più e già devono risultare sempre nitide e corrette.",
+            ],
+            [
+                "Un motore locale veloce consente di tradurre o annotare qualsiasi",
+                "pagina senza inviare immagini in rete, tutelando così la riservatezza",
+                "e garantendo risposte coerenti anche in modalità aereo…",
+            ],
+        ],
+        caption=[
+            "Nota: verifica della precisione su prosa italiana con accenti gravi e acuti (à, è, é, ì, ò, ù).",
+        ],
+    )
+    record_page(p_it, "euro_latn", "it", "Latn", "prose", gt_it)
+    euro_latn_files.append(str(p_it))
+
+    p_pl = out_dir / "euro_latn_pl_twocol.png"
+    gt_pl = make_euro_twocol_page(
+        p_pl,
+        sans_latn,
+        "Przegląd Języków Europejskich — Znaki Diakrytyczne",
+        [
+            "W języku polskim znaki diakrytyczne",
+            "występują niemal w każdym zdaniu:",
+            "zażółć gęślą jaźń — klasyczny test",
+            "obejmujący ą, ć, ę, ł, ń, ó, ś, ź, ż.",
+            "Książka, źródło, żółć, szczęście,",
+            "późny wieczór i ciężka praca dają",
+            "świetny sprawdzian rozpoznawania.",
+            "Dokładność w trybie offline zależy",
+            "od jakości modelu oraz rozdzielczości.",
+            "Każda linia tekstu jest weryfikowana",
+            "względem wzorcowego zapisu znaków…",
+        ],
+        [
+            "Dodatkowe znaki północne i środkowe:",
+            "duńskie i norweskie ø, å, æ: København,",
+            "Ålborg, fjord i północny wiatr.",
+            "Węgierskie ő i ű: erdő, fű, gyönyörű,",
+            "a także czeskie i niemieckie przykłady:",
+            "„Prüfung“, «Réseau» i długi myślnik —",
+            "wszystkie w jednym układzie kolumn.",
+            "Ten arkusz testowy sprawdza stabilność",
+            "rozpoznawania alfabetu łacińskiego",
+            "bez potrzeby dodatkowych pakietów.",
+        ],
+    )
+    record_page(p_pl, "euro_latn", "pl", "Latn", "two_column", gt_pl)
+    euro_latn_files.append(str(p_pl))
+
+    # 2. Secondary European scripts: Cyrillic (RU, UK) and Greek (EL).
+    euro_cyrl_files = []
+
+    p_ru = out_dir / "euro_cyrl_ru_prose.png"
+    gt_ru = make_euro_prose_page(
+        p_ru,
+        serif_latn,
+        "Очерк о локальном распознавании текста",
+        [
+            [
+                "Осенним вечером в тихой библиотеке зажглись тёплые лампы.",
+                "На деревянном столе лежали старые журналы, карты и заметки,",
+                "аккуратно переписанные от руки ещё полвека назад.",
+            ],
+            [
+                "«Автономный движок обязан работать быстро и предсказуемо —",
+                "отметил инженер —, особенно на смартфонах с ограниченной памятью.»",
+                "Буквы ё, й, щ, ъ, ы, ь, э, ю, я проверяют точность кириллицы…",
+            ],
+            [
+                "После завершения работы память освобождается, а отдельные",
+                "языковые пакеты загружаются только при необходимости.",
+            ],
+        ],
+        caption=[
+            "Примечание: тестовая страница на русском языке (кириллица, шрифт Noto Serif).",
+        ],
+    )
+    record_page(p_ru, "euro_cyrl", "ru", "Cyrl", "prose", gt_ru)
+    euro_cyrl_files.append(str(p_ru))
+
+    p_uk = out_dir / "euro_cyrl_uk_twocol.png"
+    gt_uk = make_euro_twocol_page(
+        p_uk,
+        sans_latn,
+        "Український текст — Дві колонки",
+        [
+            "Українська абетка містить особливі",
+            "літери: є, і, ї та ґ, які важливо",
+            "розпізнавати без жодних помилок.",
+            "Слова «Київ», «їжак», «ґанок»,",
+            "«мрія», «єдність» і «сільський»",
+            "перевіряють якість моделі кирилиці.",
+            "Локальна обробка працює без мережі",
+            "та зберігає приватність читача.",
+            "Кожну сторінку оцінюємо за часом",
+            "і відсотком помилок символів…",
+        ],
+        [
+            "Модульне завантаження дозволяє",
+            "тримати на пристрої лише потрібні",
+            "мовні пакети та економити місце.",
+            "Навіть якщо завантажено всі мови,",
+            "список дозволених скриптів не дає",
+            "зайвим моделям займати пам'ять.",
+            "Цей двоколонковий макет перевіряє",
+            "порядок читання, переноси рядків",
+            "і точність розпізнавання тексту.",
+        ],
+    )
+    record_page(p_uk, "euro_cyrl", "uk", "Cyrl", "two_column", gt_uk)
+    euro_cyrl_files.append(str(p_uk))
+
+    euro_grek_files = []
+    p_el = out_dir / "euro_grek_el_prose.png"
+    gt_el = make_euro_prose_page(
+        p_el,
+        serif_latn,
+        "Σημειώσεις για την Οπτική Αναγνώριση Χαρακτήρων",
+        [
+            [
+                "Το απόγευμα στην παλιά βιβλιοθήκη επικρατούσε απόλυτη ησυχία.",
+                "Οι σελίδες των βιβλίων περιείχαν τόνους και διαλυτικά: ά, έ, ή, ί,",
+                "ό, ύ, ώ, ϊ, ϋ, καθώς και κεφαλαία γράμματα από το ελληνικό αλφάβητο.",
+            ],
+            [
+                "«Η τοπική αναγνώριση κειμένου λειτουργεί χωρίς σύνδεση στο διαδίκτυο —",
+                "εξήγησε ο μηχανικός — και προστατεύει πλήρως τα δεδομένα του χρήστη.»",
+                "Μετράμε τη μνήμη, την ταχύτητα και την ακρίβεια ανά γλώσσα…",
+            ],
+            [
+                "Η επιλεκτική λήψη πακέτων επιτρέπει στον καθένα να εγκαθιστά μόνο",
+                "τα αλφάβητα που χρειάζεται, διατηρώντας μικρό το μέγεθος της εφαρμογής.",
+            ],
+        ],
+        caption=[
+            "Σημείωση: δοκιμαστική σελίδα στα ελληνικά με τόνους και διαλυτικά (Noto Serif).",
+        ],
+    )
+    record_page(p_el, "euro_grek", "el", "Grek", "prose", gt_el)
+    euro_grek_files.append(str(p_el))
+
+    manifest["euro"]["latn"] = euro_latn_files
+    manifest["euro"]["cyrl"] = euro_cyrl_files
+    manifest["euro"]["grek"] = euro_grek_files
 
     for cap in (1600, 2048):
         ja_files = [
@@ -397,16 +834,28 @@ def main() -> int:
             out_dir / f"ja_bubbles_{cap}.png",
             out_dir / f"ja_mixed_furigana_{cap}.png",
         ]
-        manifest["ground_truth"][str(ja_files[0])] = make_ja_vertical_dense(ja_files[0], cap, serif_jp)
-        manifest["ground_truth"][str(ja_files[1])] = make_ja_bubbles(ja_files[1], cap, sans_jp)
-        manifest["ground_truth"][str(ja_files[2])] = make_ja_mixed_furigana(ja_files[2], cap, sans_jp, serif_jp)
+        gt_ja0 = make_ja_vertical_dense(ja_files[0], cap, serif_jp)
+        gt_ja1 = make_ja_bubbles(ja_files[1], cap, sans_jp)
+        gt_ja2 = make_ja_mixed_furigana(ja_files[2], cap, sans_jp, serif_jp)
+        manifest["ground_truth"][str(ja_files[0])] = gt_ja0
+        manifest["ground_truth"][str(ja_files[1])] = gt_ja1
+        manifest["ground_truth"][str(ja_files[2])] = gt_ja2
+        if cap == 1600:
+            record_page(ja_files[0], "ja", "ja", "Jpan", "vertical_dense", gt_ja0)
+            record_page(ja_files[1], "ja", "ja", "Jpan", "bubbles", gt_ja1)
+            record_page(ja_files[2], "ja", "ja", "Jpan", "mixed_furigana", gt_ja2)
 
         latn_files = [
             out_dir / f"latn_dense_{cap}.png",
             out_dir / f"latn_bubbles_{cap}.png",
         ]
-        manifest["ground_truth"][str(latn_files[0])] = make_latn_dense(latn_files[0], cap, sans_latn)
-        manifest["ground_truth"][str(latn_files[1])] = make_latn_bubbles(latn_files[1], cap, sans_latn)
+        gt_l0 = make_latn_dense(latn_files[0], cap, sans_latn)
+        gt_l1 = make_latn_bubbles(latn_files[1], cap, sans_latn)
+        manifest["ground_truth"][str(latn_files[0])] = gt_l0
+        manifest["ground_truth"][str(latn_files[1])] = gt_l1
+        if cap == 1600:
+            record_page(latn_files[0], "latn_en", "en", "Latn", "dense", gt_l0)
+            record_page(latn_files[1], "latn_en", "en", "Latn", "bubbles", gt_l1)
 
         manifest["bench"][f"ja_{cap}"] = [str(p) for p in ja_files]
         manifest["bench"][f"latn_{cap}"] = [str(p) for p in latn_files]
@@ -422,6 +871,17 @@ def main() -> int:
                 "Every sentence on this page uses only Latin letters.",
                 "Benchmarking memory usage and inference latency cleanly.",
                 "Modular language packs keep installation sizes minimal.",
+            ],
+        ),
+        "Grek": (
+            sans_latn,
+            False,
+            [
+                "Αυτή είναι μια δοκιμαστική σελίδα για το ελληνικό αλφάβητο.",
+                "Η τοπική αναγνώριση κειμένου λειτουργεί χωρίς διαδίκτυο.",
+                "Ελέγχουμε ποια αρχεία φορτώνονται για την ελληνική γραφή.",
+                "Η μέτρηση μεγέθους βοηθά στον σχεδιασμό πακέτων γλώσσας.",
+                "Κάθε πρόταση περιέχει τόνους και καθαρούς χαρακτήρες.",
             ],
         ),
         "Jpan": (

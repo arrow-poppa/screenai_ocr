@@ -239,14 +239,48 @@ jobs:
           bash tools/ci_build_tflite.sh android-arm64-v8a /tmp/tf_src /tmp/tflite_prebuilt_android_arm64 "$NDK_DIR"
 
   # ---------------------------------------------------------------------------
-  # Phase 1 Item 1: Correctness Gate A on macOS arm64 (macos-15)
+  # Generate deterministic synthetic test pages once (OFL Noto fonts, no Google files)
   # ---------------------------------------------------------------------------
-  mac-arm64-gate:
-    name: "A: Correctness Gate (macos-latest arm64)"
-    runs-on: macos-latest
-    needs: [probe-cipd, build-tflite-mac-arm64]
+  gen-pages:
+    name: "Gen: Synthetic European & Multi-Script Pages"
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install Pillow & Noto fonts (OFL)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            python3-pil libraqm0 libharfbuzz0b libfribidi0 \
+            fonts-noto-cjk fonts-noto-core
+
+      - name: Generate synthetic pages
+        run: |
+          python3 -I tools/gen_spike_pages.py --out-dir /tmp/spike_pages
+          ls -lh /tmp/spike_pages/
+
+      - name: Upload synthetic pages artifact (OFL only, no Google files)
+        uses: actions/upload-artifact@v4
+        with:
+          name: spike-pages
+          retention-days: 7
+          path: /tmp/spike_pages/
+
+  # ---------------------------------------------------------------------------
+  # Phase 1 Item 1 + Phase 2 Gates: Correctness Gate A, REC_BATCH & Allowlist on macOS arm64
+  # ---------------------------------------------------------------------------
+  mac-arm64-gate:
+    name: "A: Correctness, REC_BATCH & Allowlist Gate (macos-latest arm64)"
+    runs-on: macos-latest
+    needs: [probe-cipd, build-tflite-mac-arm64, gen-pages]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download synthetic pages artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: spike-pages
+          path: /tmp/spike_pages
 
       - name: Install ninja & Pillow
         run: |
@@ -310,12 +344,43 @@ jobs:
             cat gate-mac-arm64.md
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: "Phase 2 Gate: SCREENAI_REC_BATCH (8/4/2/1) byte-identity on 96 testdata/ images"
+        run: |
+          /tmp/venv/bin/python -I tools/gen_apk_manifest.py rec-batch-exp \
+            --mode mac-gate \
+            --orig-lib "${{ steps.fetch-models.outputs.orig_lib }}" \
+            --our-lib "$PWD/cpp/build/libchromescreenai.so" \
+            --model-dir "${{ steps.fetch-models.outputs.model_dir }}" \
+            --testdata-dir testdata \
+            --json-out rec-batch-mac.json \
+            --md-out rec-batch-mac.md
+          cat rec-batch-mac.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Phase 2 Gate: SCREENAI_ENABLED_SCRIPTS allowlist == physical subset (byte-identical)"
+        run: |
+          /tmp/venv/bin/python -I tools/gen_apk_manifest.py allowlist-gate \
+            --our-lib "$PWD/cpp/build/libchromescreenai.so" \
+            --model-dir "${{ steps.fetch-models.outputs.model_dir }}" \
+            --pages-manifest /tmp/spike_pages/manifest.json \
+            --json-out allowlist-mac.json \
+            --md-out allowlist-mac.md
+          cat allowlist-mac.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Phase 2: Compute mac-arm64 per-page SHA-256 hashes (hashes only)"
+        run: |
+          /tmp/venv/bin/python -I tools/gen_apk_manifest.py page-hashes \
+            --our-lib "$PWD/cpp/build/libchromescreenai.so" \
+            --model-dir "${{ steps.fetch-models.outputs.model_dir }}" \
+            --pages-manifest /tmp/spike_pages/manifest.json \
+            --arch-label mac-arm64 \
+            --out mac-page-hashes.json
+
       - name: Delete ephemeral Google files
         if: always()
         run: |
           rm -rf /tmp/screenai_models /tmp/cipd
 
-      - name: Upload Mac arm64 gate report only (no Google files)
+      - name: Upload Mac arm64 gate report & page hashes only (no Google files)
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -324,17 +389,28 @@ jobs:
           path: |
             gate-mac-arm64.json
             gate-mac-arm64.md
+            rec-batch-mac.json
+            rec-batch-mac.md
+            allowlist-mac.json
+            allowlist-mac.md
+            mac-page-hashes.json
           if-no-files-found: ignore
 
   # ---------------------------------------------------------------------------
   # Phase 1 Items 1(ref.pb), 3, 4, 5 + C & D on Linux arm64 (ubuntu-24.04-arm)
   # ---------------------------------------------------------------------------
   arm64-gate-and-bench:
-    name: "A(ref)/C/D/F/Mem/Unload (ubuntu-24.04-arm)"
+    name: "A(ref)/C/D/F/Mem/Unload/Phase2-Exp (ubuntu-24.04-arm)"
     runs-on: ubuntu-24.04-arm
-    needs: [probe-cipd, build-tflite-arm64]
+    needs: [probe-cipd, build-tflite-arm64, gen-pages]
     steps:
       - uses: actions/checkout@v4
+
+      - name: Download synthetic pages artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: spike-pages
+          path: /tmp/spike_pages
 
       - name: Install build, font, and measurement tools
         run: |
@@ -407,12 +483,46 @@ jobs:
               echo "### Pinned \`version:153.05\` vs stored \`testdata/*.ref.pb\`"
               cat gate-arm64-153-05.md
             } >> "$GITHUB_STEP_SUMMARY"
-            rm -rf /tmp/screenai_models_153_05
           fi
 
-      - name: Generate synthetic test pages (Noto fonts, OFL)
+      - name: "Phase 2: Enumerate ALL scripts & compute SHA-256 hashes (pinned 153.05, metadata only)"
         run: |
-          python3 -I tools/gen_spike_pages.py --out-dir /tmp/spike_pages
+          MDIR="${{ steps.fetch-models.outputs.model_dir_153_05 }}"
+          MDIR="${MDIR:-${{ steps.fetch-models.outputs.model_dir }}}"
+          IID="${{ needs.probe-cipd.outputs.linux_153_05_instance }}"
+          IID="${IID:-${{ needs.probe-cipd.outputs.linux_instance }}}"
+          python3 -I tools/gen_apk_manifest.py model-hashes \
+            --model-dir "$MDIR" \
+            --cipd-package "${{ needs.probe-cipd.outputs.linux_pkg }}" \
+            --cipd-version "version:153.05" \
+            --cipd-instance "$IID" \
+            --out model_hashes.json \
+            --md-out all-scripts.md
+          cat all-scripts.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Phase 2: SCREENAI_REC_BATCH (8/4/2/1) RSS & speed on European Latin pages (arm64)"
+        run: |
+          MDIR="${{ steps.fetch-models.outputs.model_dir_153_05 }}"
+          MDIR="${MDIR:-${{ steps.fetch-models.outputs.model_dir }}}"
+          python3 -I tools/gen_apk_manifest.py rec-batch-exp \
+            --mode linux-bench \
+            --spike-bench "$PWD/cpp/build/spike_bench" \
+            --model-dir "$MDIR" \
+            --pages-manifest /tmp/spike_pages/manifest.json \
+            --json-out rec-batch-arm64.json \
+            --md-out rec-batch-arm64.md
+          cat rec-batch-arm64.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Phase 2: Compute linux-arm64 per-page SHA-256 hashes (hashes only)"
+        run: |
+          MDIR="${{ steps.fetch-models.outputs.model_dir_153_05 }}"
+          MDIR="${MDIR:-${{ steps.fetch-models.outputs.model_dir }}}"
+          python3 -I tools/gen_apk_manifest.py page-hashes \
+            --our-lib "$PWD/cpp/build/libchromescreenai.so" \
+            --model-dir "$MDIR" \
+            --pages-manifest /tmp/spike_pages/manifest.json \
+            --arch-label linux-arm64 \
+            --out linux-page-hashes.json
 
       - name: "Deliverable C: Missing-recognizer fallback test"
         run: |
@@ -499,6 +609,11 @@ jobs:
             mem-experiments.md
             unload-arm64.json
             unload-arm64.md
+            model_hashes.json
+            all-scripts.md
+            rec-batch-arm64.json
+            rec-batch-arm64.md
+            linux-page-hashes.json
           if-no-files-found: ignore
 
   # ---------------------------------------------------------------------------

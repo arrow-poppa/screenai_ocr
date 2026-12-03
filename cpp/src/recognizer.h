@@ -53,6 +53,8 @@ class LineRecognizer {
   bool light_ = false;
   std::map<std::string, std::unique_ptr<rec::ScriptRecognizer>> recognizers_;
   std::set<std::string> missing_logged_;
+  bool has_script_allowlist_ = false;
+  std::set<std::string> enabled_scripts_;
 };
 
 }  // namespace screenai
