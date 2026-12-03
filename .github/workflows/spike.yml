@@ -479,7 +479,7 @@ jobs:
             --md-out all-scripts.md
           cat all-scripts.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: "Phase 2: SCREENAI_REC_BATCH (8/4/2/1) RSS & speed on European Latin pages (arm64)"
+      - name: "Phase 2: SCREENAI_REC_BATCH (8/4/2/1) RSS, speed & 96-image self-parity (arm64)"
         run: |
           MDIR="${{ steps.fetch-models.outputs.model_dir_153_05 }}"
           MDIR="${MDIR:-${{ steps.fetch-models.outputs.model_dir }}}"
@@ -491,6 +491,27 @@ jobs:
             --json-out rec-batch-arm64.json \
             --md-out rec-batch-arm64.md
           cat rec-batch-arm64.md >> "$GITHUB_STEP_SUMMARY"
+
+          python3 -I tools/gen_apk_manifest.py rec-batch-exp \
+            --mode linux-gate \
+            --our-lib "$PWD/cpp/build/libchromescreenai.so" \
+            --model-dir "$MDIR" \
+            --testdata-dir testdata \
+            --json-out rec-batch-gate-arm64.json \
+            --md-out rec-batch-gate-arm64.md
+          cat rec-batch-gate-arm64.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Phase 2 Gate (arm64): SCREENAI_ENABLED_SCRIPTS allowlist == physical subset"
+        run: |
+          MDIR="${{ steps.fetch-models.outputs.model_dir_153_05 }}"
+          MDIR="${MDIR:-${{ steps.fetch-models.outputs.model_dir }}}"
+          python3 -I tools/gen_apk_manifest.py allowlist-gate \
+            --our-lib "$PWD/cpp/build/libchromescreenai.so" \
+            --model-dir "$MDIR" \
+            --pages-manifest /tmp/spike_pages/manifest.json \
+            --json-out allowlist-arm64.json \
+            --md-out allowlist-arm64.md
+          cat allowlist-arm64.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: "Phase 2: Compute linux-arm64 per-page SHA-256 hashes (hashes only)"
         run: |
@@ -592,6 +613,10 @@ jobs:
             all-scripts.md
             rec-batch-arm64.json
             rec-batch-arm64.md
+            rec-batch-gate-arm64.json
+            rec-batch-gate-arm64.md
+            allowlist-arm64.json
+            allowlist-arm64.md
             linux-page-hashes.json
           if-no-files-found: ignore
 
@@ -809,6 +834,7 @@ jobs:
     name: "Phase 2: Android Bench APK (arm64-v8a)"
     runs-on: ubuntu-latest
     needs: [android-arm64, gen-pages, mac-arm64-gate, arm64-gate-and-bench]
+    if: always() && needs.android-arm64.result == 'success' && needs.gen-pages.result == 'success' && needs.arm64-gate-and-bench.result == 'success'
     steps:
       - uses: actions/checkout@v4
 
@@ -833,6 +859,7 @@ jobs:
           name: spike-pages
           path: /tmp/apk_inputs/pages
       - uses: actions/download-artifact@v4
+        if: needs.mac-arm64-gate.result == 'success'
         with:
           name: mac-arm64-gate-report
           path: /tmp/apk_inputs/mac
@@ -851,9 +878,13 @@ jobs:
           cp /tmp/apk_inputs/linux/model_hashes.json \
              bench/android/app/src/main/assets/model_hashes.json
 
+          MAC_ARG=""
+          if [ -f /tmp/apk_inputs/mac/mac-page-hashes.json ]; then
+            MAC_ARG="/tmp/apk_inputs/mac/mac-page-hashes.json"
+          fi
           python3 -I tools/gen_apk_manifest.py merge-pages \
             --pages-manifest /tmp/apk_inputs/pages/manifest.json \
-            --mac-hashes /tmp/apk_inputs/mac/mac-page-hashes.json \
+            --mac-hashes "$MAC_ARG" \
             --linux-hashes /tmp/apk_inputs/linux/linux-page-hashes.json \
             --out bench/android/app/src/main/assets/bench_pages/pages_manifest.json
 

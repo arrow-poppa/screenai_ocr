@@ -424,12 +424,14 @@ def cmd_page_hashes(args):
 
 def cmd_merge_pages(args):
     manifest = json.loads(Path(args.pages_manifest).read_text())
-    mac = json.loads(Path(args.mac_hashes).read_text())["pages"]
+    mac_path = Path(args.mac_hashes) if args.mac_hashes else None
+    mac = json.loads(mac_path.read_text())["pages"] if (mac_path and mac_path.is_file()) else {}
     linux = json.loads(Path(args.linux_hashes).read_text())["pages"]
 
     merged_pages = []
     for p in manifest["pages"]:
         fname = p["file"]
+        mac_entry = mac.get(fname, {})
         merged_pages.append({
             "file": fname,
             "category": p.get("category", ""),
@@ -439,15 +441,15 @@ def cmd_merge_pages(args):
             "width": p.get("width", 0),
             "height": p.get("height", 0),
             "ground_truth": p.get("ground_truth", ""),
-            "mac_arm64_sha256": mac[fname]["sha256"],
-            "mac_arm64_base_sha256": mac[fname]["base_only_sha256"],
+            "mac_arm64_sha256": mac_entry.get("sha256", ""),
+            "mac_arm64_base_sha256": mac_entry.get("base_only_sha256", ""),
             "linux_arm64_sha256": linux[fname]["sha256"],
             "linux_arm64_base_sha256": linux[fname]["base_only_sha256"],
         })
 
-    out = {"page_count": len(merged_pages), "pages": merged_pages}
+    out = {"page_count": len(merged_pages), "has_mac_hashes": bool(mac), "pages": merged_pages}
     Path(args.out).write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n")
-    print(f"Merged {len(merged_pages)} pages into {args.out}")
+    print(f"Merged {len(merged_pages)} pages into {args.out} (has_mac_hashes={bool(mac)})")
 
 
 def cmd_rec_batch_exp(args):
@@ -455,13 +457,23 @@ def cmd_rec_batch_exp(args):
     report = {"mode": args.mode, "batches": []}
     md = []
 
-    if args.mode == "mac-gate":
-        # Byte-identity against original (and against batch=8) across all 96 testdata/ images.
+    if args.mode in ("mac-gate", "linux-gate"):
         testdata = sorted(Path(args.testdata_dir).glob("*.png"))
-        orig_hashes = run_ocr_on_images(Path(args.orig_lib), Path(args.model_dir), testdata, {})
-        md.append("### `SCREENAI_REC_BATCH` Correctness Gate (`mac-arm64`, 96 `testdata/` images)")
+        if args.mode == "mac-gate":
+            ref_hashes = run_ocr_on_images(Path(args.orig_lib), Path(args.model_dir), testdata, {})
+            ref_label = "Original (`mac-arm64`)"
+            md.append("### `SCREENAI_REC_BATCH` Correctness Gate (`mac-arm64`, 96 `testdata/` images)")
+        else:
+            ref_hashes = run_ocr_on_images(
+                Path(args.our_lib),
+                Path(args.model_dir),
+                testdata,
+                {"SCREENAI_SHARED_MODEL": "1", "SCREENAI_SHARED_WEIGHTS_CACHE": "1", "SCREENAI_REC_BATCH": "8"},
+            )
+            ref_label = "Ours `batch=8` (`linux-arm64`)"
+            md.append("### `SCREENAI_REC_BATCH` Self-Parity Gate (`linux-arm64`, 96 `testdata/` images)")
         md.append("")
-        md.append("| `SCREENAI_REC_BATCH` | Byte-identical vs Original | Status |")
+        md.append(f"| `SCREENAI_REC_BATCH` | Byte-identical vs {ref_label} | Status |")
         md.append("| ---: | ---: | --- |")
         for b in batches:
             ours = run_ocr_on_images(
@@ -474,7 +486,7 @@ def cmd_rec_batch_exp(args):
                     "SCREENAI_REC_BATCH": str(b),
                 },
             )
-            matches = sum(1 for p in testdata if ours[p.name]["sha256"] == orig_hashes[p.name]["sha256"])
+            matches = sum(1 for p in testdata if ours[p.name]["sha256"] == ref_hashes[p.name]["sha256"])
             ok = matches == len(testdata)
             report["batches"].append({"batch": b, "matches": matches, "total": len(testdata), "byte_identical": ok})
             md.append(f"| {b} | {matches}/{len(testdata)} | {'PASS' if ok else 'DIFF'} |")
@@ -633,13 +645,13 @@ def main():
 
     p_mp = sub.add_parser("merge-pages")
     p_mp.add_argument("--pages-manifest", required=True)
-    p_mp.add_argument("--mac-hashes", required=True)
+    p_mp.add_argument("--mac-hashes", default="")
     p_mp.add_argument("--linux-hashes", required=True)
     p_mp.add_argument("--out", required=True)
     p_mp.set_defaults(func=cmd_merge_pages)
 
     p_rb = sub.add_parser("rec-batch-exp")
-    p_rb.add_argument("--mode", choices=["mac-gate", "linux-bench"], required=True)
+    p_rb.add_argument("--mode", choices=["mac-gate", "linux-gate", "linux-bench"], required=True)
     p_rb.add_argument("--our-lib", default="")
     p_rb.add_argument("--orig-lib", default="")
     p_rb.add_argument("--spike-bench", default="")
