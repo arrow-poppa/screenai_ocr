@@ -313,7 +313,7 @@ class SkBitmap(ctypes.Structure):
 
 lib = ctypes.CDLL(str(lib_path.resolve()))
 SIZE_FN = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_char_p)
-CONTENT_FN = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p)
+CONTENT_FN = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_void_p)
 
 def get_size(rel_b):
     p = model_dir / rel_b.decode("utf-8")

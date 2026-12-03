@@ -102,8 +102,8 @@ data class IsolationResult(
 )
 
 object BenchRunner {
-    // Updated after CI SCREENAI_REC_BATCH experiment if needed.
-    val EXPOSED_REC_BATCHES = listOf(4, 2, 1)
+    // Best SCREENAI_REC_BATCH values from CI arm64 experiment (batch=4 fastest, batch=2 lowest peak).
+    val EXPOSED_REC_BATCHES = listOf(4, 2)
 
     fun loadPages(context: Context): List<BenchPage> {
         val text = context.assets.open("bench_pages/pages_manifest.json")
