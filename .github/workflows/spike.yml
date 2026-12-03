@@ -139,27 +139,6 @@ jobs:
   # ---------------------------------------------------------------------------
   # Dedicated open-source TFLite build + cache jobs (all run in parallel)
   # ---------------------------------------------------------------------------
-  build-tflite-mac-arm64:
-    name: "Cache TFLite (mac-arm64)"
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install ninja
-        run: brew install ninja
-
-      - name: Cache open-source TFLite prebuilt (mac-arm64)
-        id: cache
-        uses: actions/cache@v4
-        with:
-          path: /tmp/tflite_prebuilt_mac_arm64
-          key: tflite-${{ env.TFLITE_CACHE_VER }}-mac-arm64-${{ env.TF_TAG }}-${{ env.XNNPACK_REV }}-${{ env.CPUINFO_REV }}-${{ env.PTHREADPOOL_REV }}-${{ env.KLEIDIAI_REV }}
-
-      - name: Build TFLite (mac-arm64, if cache miss)
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          bash tools/ci_build_tflite.sh mac-arm64 /tmp/tf_src /tmp/tflite_prebuilt_mac_arm64
-
   build-tflite-arm64:
     name: "Cache TFLite (linux-arm64)"
     runs-on: ubuntu-24.04-arm
@@ -270,9 +249,9 @@ jobs:
   # Phase 1 Item 1 + Phase 2 Gates: Correctness Gate A, REC_BATCH & Allowlist on macOS arm64
   # ---------------------------------------------------------------------------
   mac-arm64-gate:
-    name: "A: Correctness, REC_BATCH & Allowlist Gate (macos-latest arm64)"
-    runs-on: macos-latest
-    needs: [probe-cipd, build-tflite-mac-arm64, gen-pages]
+    name: "A: Correctness, REC_BATCH & Allowlist Gate (macos-15 arm64)"
+    runs-on: macos-15
+    needs: [probe-cipd, gen-pages]
     steps:
       - uses: actions/checkout@v4
 
