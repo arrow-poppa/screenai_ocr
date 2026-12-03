@@ -7,26 +7,64 @@
 
 namespace screenai {
 
+std::shared_ptr<SharedModelData> SharedModelData::Create(std::string model_bytes) {
+  auto s = std::make_shared<SharedModelData>();
+  s->bytes = std::move(model_bytes);
+  s->model = tflite::FlatBufferModel::VerifyAndBuildFromBuffer(s->bytes.data(), s->bytes.size());
+  if (!s->model) return nullptr;
+  return s;
+}
+
+void XnnpackWeightsCacheDeleter::operator()(TfLiteXNNPackDelegateWeightsCache* cache) const {
+  if (cache) TfLiteXNNPackDelegateWeightsCacheDelete(cache);
+}
+
+XnnpackWeightsCachePtr CreateXnnpackWeightsCache() {
+  return XnnpackWeightsCachePtr(TfLiteXNNPackDelegateWeightsCacheCreate());
+}
+
+bool FinalizeXnnpackWeightsCache(TfLiteXNNPackDelegateWeightsCache* cache) {
+  return cache && TfLiteXNNPackDelegateWeightsCacheFinalizeHard(cache);
+}
+
+std::unique_ptr<TfliteModel> TfliteModel::BuildFromFlatBuffer(std::unique_ptr<TfliteModel> m,
+                                                              const tflite::FlatBufferModel& fb, int num_threads,
+                                                              OpRegistrar custom_ops, bool use_xnnpack,
+                                                              TfLiteXNNPackDelegateWeightsCache* weights_cache) {
+  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
+  if (custom_ops) custom_ops(&resolver);
+  if (tflite::InterpreterBuilder(fb, resolver)(&m->interpreter_, num_threads) != kTfLiteOk || !m->interpreter_)
+    return nullptr;
+  if (use_xnnpack) {
+    TfLiteXNNPackDelegateOptions opts = TfLiteXNNPackDelegateOptionsDefault();
+    opts.num_threads = num_threads;
+    if (weights_cache) opts.weights_cache = weights_cache;
+    m->delegate_ = TfLiteXNNPackDelegateCreate(&opts);
+    if (m->interpreter_->ModifyGraphWithDelegate(m->delegate_) != kTfLiteOk) return nullptr;
+  }
+  return m;
+}
+
 std::unique_ptr<TfliteModel> TfliteModel::Create(std::string model_bytes, int num_threads, OpRegistrar custom_ops,
-                                                 bool use_xnnpack) {
+                                                 bool use_xnnpack, TfLiteXNNPackDelegateWeightsCache* weights_cache) {
   std::unique_ptr<TfliteModel> m(new TfliteModel());
   m->bytes_ = std::move(model_bytes);
   // Verified like the original, which rejects truncated or malformed model files at init instead of reading
   // past the buffer.
   m->model_ = tflite::FlatBufferModel::VerifyAndBuildFromBuffer(m->bytes_.data(), m->bytes_.size());
   if (!m->model_) return nullptr;
-  tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
-  if (custom_ops) custom_ops(&resolver);
-  if (tflite::InterpreterBuilder(*m->model_, resolver)(&m->interpreter_, num_threads) != kTfLiteOk ||
-      !m->interpreter_)
-    return nullptr;
-  if (use_xnnpack) {
-    TfLiteXNNPackDelegateOptions opts = TfLiteXNNPackDelegateOptionsDefault();
-    opts.num_threads = num_threads;
-    m->delegate_ = TfLiteXNNPackDelegateCreate(&opts);
-    if (m->interpreter_->ModifyGraphWithDelegate(m->delegate_) != kTfLiteOk) return nullptr;
-  }
-  return m;
+  const tflite::FlatBufferModel& fb = *m->model_;
+  return BuildFromFlatBuffer(std::move(m), fb, num_threads, custom_ops, use_xnnpack, weights_cache);
+}
+
+std::unique_ptr<TfliteModel> TfliteModel::CreateShared(std::shared_ptr<SharedModelData> shared, int num_threads,
+                                                       OpRegistrar custom_ops, bool use_xnnpack,
+                                                       TfLiteXNNPackDelegateWeightsCache* weights_cache) {
+  if (!shared || !shared->model) return nullptr;
+  std::unique_ptr<TfliteModel> m(new TfliteModel());
+  m->shared_ = std::move(shared);
+  const tflite::FlatBufferModel& fb = *m->shared_->model;
+  return BuildFromFlatBuffer(std::move(m), fb, num_threads, custom_ops, use_xnnpack, weights_cache);
 }
 
 TfliteModel::~TfliteModel() {

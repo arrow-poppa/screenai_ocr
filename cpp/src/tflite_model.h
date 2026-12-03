@@ -11,14 +11,34 @@
 #include "tensorflow/lite/model_builder.h"
 #include "tensorflow/lite/mutable_op_resolver.h"
 
+struct TfLiteXNNPackDelegateWeightsCache;
+
 namespace screenai {
+
+struct SharedModelData {
+  std::string bytes;
+  std::unique_ptr<tflite::FlatBufferModel> model;
+  static std::shared_ptr<SharedModelData> Create(std::string model_bytes);
+};
+
+struct XnnpackWeightsCacheDeleter {
+  void operator()(TfLiteXNNPackDelegateWeightsCache* cache) const;
+};
+using XnnpackWeightsCachePtr = std::unique_ptr<TfLiteXNNPackDelegateWeightsCache, XnnpackWeightsCacheDeleter>;
+
+XnnpackWeightsCachePtr CreateXnnpackWeightsCache();
+bool FinalizeXnnpackWeightsCache(TfLiteXNNPackDelegateWeightsCache* cache);
 
 class TfliteModel {
  public:
   // `custom_ops` may add registrations (e.g. the language-ID ops) to the builtin resolver.
   using OpRegistrar = void (*)(tflite::MutableOpResolver*);
   static std::unique_ptr<TfliteModel> Create(std::string model_bytes, int num_threads = 1,
-                                             OpRegistrar custom_ops = nullptr, bool use_xnnpack = true);
+                                             OpRegistrar custom_ops = nullptr, bool use_xnnpack = true,
+                                             TfLiteXNNPackDelegateWeightsCache* weights_cache = nullptr);
+  static std::unique_ptr<TfliteModel> CreateShared(std::shared_ptr<SharedModelData> shared, int num_threads = 1,
+                                                   OpRegistrar custom_ops = nullptr, bool use_xnnpack = true,
+                                                   TfLiteXNNPackDelegateWeightsCache* weights_cache = nullptr);
   ~TfliteModel();
 
   tflite::Interpreter* interpreter() { return interpreter_.get(); }
@@ -35,8 +55,13 @@ class TfliteModel {
 
  private:
   TfliteModel() = default;
+  static std::unique_ptr<TfliteModel> BuildFromFlatBuffer(std::unique_ptr<TfliteModel> m,
+                                                          const tflite::FlatBufferModel& fb, int num_threads,
+                                                          OpRegistrar custom_ops, bool use_xnnpack,
+                                                          TfLiteXNNPackDelegateWeightsCache* weights_cache);
   std::string bytes_;
   std::unique_ptr<tflite::FlatBufferModel> model_;
+  std::shared_ptr<SharedModelData> shared_;
   std::unique_ptr<tflite::Interpreter> interpreter_;
   TfLiteDelegate* delegate_ = nullptr;
   bool dirty_ = true;

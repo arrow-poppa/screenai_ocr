@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <atomic>
+#include <fstream>
 #include <map>
 #include <thread>
 
@@ -263,11 +264,27 @@ class ScriptRecognizer {
 
  private:
   Config cfg_;
+  XnnpackWeightsCachePtr weights_cache_;              // must outlive models_ (destroyed after models_)
   std::vector<std::unique_ptr<TfliteModel>> models_;  // interpreter pool
   std::map<int, std::string> labels_;
   std::unique_ptr<CtcBeamDecoder> decoder_;
   std::map<std::string, int> out_tensor_;  // signature output name -> tensor index
 };
+
+void LogMemPoint(const char* tag, const std::string& label) {
+  const char* v = std::getenv("SCREENAI_MEM_BREAKDOWN");
+  if (!v || !*v || std::strcmp(v, "0") == 0) return;
+  long vm_rss_kb = -1, vm_hwm_kb = -1;
+#if defined(__linux__)
+  std::ifstream f("/proc/self/status");
+  std::string line;
+  while (std::getline(f, line)) {
+    if (line.rfind("VmRSS:", 0) == 0) std::sscanf(line.c_str() + 6, "%ld", &vm_rss_kb);
+    if (line.rfind("VmHWM:", 0) == 0) std::sscanf(line.c_str() + 6, "%ld", &vm_hwm_kb);
+  }
+#endif
+  std::fprintf(stderr, "SCREENAI_MEM\t%s\t%s\t%ld\t%ld\n", tag, label.c_str(), vm_rss_kb, vm_hwm_kb);
+}
 
 namespace {
 
@@ -277,6 +294,11 @@ int EnvPositiveInt(const char* name, int fallback) {
   char* end = nullptr;
   const long n = std::strtol(v, &end, 10);
   return (end != v && *end == '\0' && n >= 1) ? static_cast<int>(n) : fallback;
+}
+
+bool EnvFlagEnabled(const char* name) {
+  const char* v = std::getenv(name);
+  return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
 }  // namespace
@@ -292,18 +314,54 @@ std::unique_ptr<ScriptRecognizer> ScriptRecognizer::Create(const Resources& res,
   // Opt-in overrides (unset leaves the shipped config values untouched).
   r->cfg_.pool_size = EnvPositiveInt("SCREENAI_POOL_SIZE", r->cfg_.pool_size);
   r->cfg_.interpreter_threads = EnvPositiveInt("SCREENAI_NUM_THREADS", r->cfg_.interpreter_threads);
+  const bool shared_model = EnvFlagEnabled("SCREENAI_SHARED_MODEL");
+  const bool shared_weights = EnvFlagEnabled("SCREENAI_SHARED_WEIGHTS_CACHE");
+  const std::string tag = r->cfg_.script_id.empty() ? config_file : r->cfg_.script_id;
+  LogMemPoint("rec_start", tag);
+
   std::string model;
   if (!res.Read(kModelDir + r->cfg_.model_path, &model)) {
     *error = "cannot read " + r->cfg_.model_path;
     return nullptr;
   }
-  for (int i = 0; i < r->cfg_.pool_size; i++) {
-    r->models_.push_back(TfliteModel::Create(model, r->cfg_.interpreter_threads));
-    if (!r->models_.back()) {
-      *error = "cannot load " + r->cfg_.model_path;
+  LogMemPoint("rec_after_read", tag);
+
+  if (shared_weights) {
+    r->weights_cache_ = CreateXnnpackWeightsCache();
+    if (!r->weights_cache_) {
+      *error = "cannot create XNNPACK weights cache";
       return nullptr;
     }
   }
+  if (shared_model) {
+    auto shared = SharedModelData::Create(std::move(model));
+    if (!shared) {
+      *error = "cannot load " + r->cfg_.model_path;
+      return nullptr;
+    }
+    for (int i = 0; i < r->cfg_.pool_size; i++) {
+      r->models_.push_back(TfliteModel::CreateShared(shared, r->cfg_.interpreter_threads, nullptr, true,
+                                                     r->weights_cache_.get()));
+      if (!r->models_.back()) {
+        *error = "cannot load " + r->cfg_.model_path;
+        return nullptr;
+      }
+    }
+  } else {
+    for (int i = 0; i < r->cfg_.pool_size; i++) {
+      r->models_.push_back(
+          TfliteModel::Create(model, r->cfg_.interpreter_threads, nullptr, true, r->weights_cache_.get()));
+      if (!r->models_.back()) {
+        *error = "cannot load " + r->cfg_.model_path;
+        return nullptr;
+      }
+    }
+  }
+  if (r->weights_cache_ && !FinalizeXnnpackWeightsCache(r->weights_cache_.get())) {
+    *error = "cannot finalize XNNPACK weights cache";
+    return nullptr;
+  }
+  LogMemPoint("rec_after_pool", tag);
   for (const auto& [name, idx] : r->models_[0]->interpreter()->signature_outputs("serving_default"))
     r->out_tensor_[name] = static_cast<int>(idx);
   std::string lm;
@@ -336,10 +394,12 @@ std::unique_ptr<ScriptRecognizer> ScriptRecognizer::Create(const Resources& res,
     *error = "label map " + r->cfg_.label_map_path + " does not match the model";
     return nullptr;
   }
+  LogMemPoint("rec_after_labels", tag);
   if (r->cfg_.has_ctc_decoder) {
     const std::string file = config_file.substr(config_file.find('/') + 1);
     r->decoder_ = CtcBeamDecoder::Create(res, "gocr/gocr_models/line_recognition_mobile_convnext320_omni", file, error);
     if (!r->decoder_) return nullptr;
+    LogMemPoint("rec_after_ctc_lm", tag);
   }
   return r;
 }
@@ -1007,6 +1067,7 @@ bool LineRecognizer::Recognize(const RgbaImage& rgba, const GrayImage& gray, Pag
     }
     const std::vector<rec::LineTensors> tensors = r->Run(scaled);
     if (tensors.size() != which.size()) return false;
+    rec::LogMemPoint("pass_after_invoke", key);
     for (size_t k = 0; k < which.size(); k++) {
       Entity& e = layout->entities[line_idx[which[k]]];
       LineState& st = state[which[k]];
@@ -1100,6 +1161,7 @@ bool LineRecognizer::Recognize(const RgbaImage& rgba, const GrayImage& gray, Pag
       }
       if (st.box_scale != 1.0f) ScaleLineBoxes(st.box_scale, &st.decode.symbols, &st.words);
     }
+    rec::LogMemPoint("pass_after_decode", key);
     return true;
   };
 
