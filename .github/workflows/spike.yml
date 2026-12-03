@@ -528,17 +528,21 @@ jobs:
             -DTFLITE_BUILD_DIR=/tmp/tflite_prebuilt_x64
           ninja -C cpp/build chromescreenai run_ocr bench_ocr spike_bench spike_unload
 
-      - name: Fetch ScreenAI Linux x64 package fresh from CIPD (ephemeral)
+      - name: Fetch ScreenAI Linux x64 package fresh from CIPD (ephemeral, version:153.05)
         id: fetch-models
         run: |
           curl -fsSL "https://chrome-infra-packages.appspot.com/client?platform=linux-amd64&version=latest" -o /tmp/cipd
           chmod +x /tmp/cipd
           rm -rf /tmp/screenai_models
           mkdir -p /tmp/screenai_models
-          printf '%s %s\n' "${{ needs.probe-cipd.outputs.linux_pkg }}" "${{ needs.probe-cipd.outputs.linux_instance }}" \
+          # Pin version:153.05 (matches screenai_ocr's target version; Nov 25 latest Linux .so traps with ud2 on standalone init).
+          VER="${{ needs.probe-cipd.outputs.linux_153_05_instance }}"
+          VER="${VER:-${{ needs.probe-cipd.outputs.linux_instance }}}"
+          printf '%s %s\n' "${{ needs.probe-cipd.outputs.linux_pkg }}" "$VER" \
             | /tmp/cipd export -root /tmp/screenai_models -ensure-file -
           MODEL_DIR=$(dirname "$(find /tmp/screenai_models -type d -name gocr | head -n 1)")
           ORIG_LIB=$(find /tmp/screenai_models -name 'libchromescreenai.so' | head -n 1)
+          echo "Using $VER -> MODEL_DIR=$MODEL_DIR ORIG_LIB=$ORIG_LIB"
           echo "model_dir=$MODEL_DIR" >> "$GITHUB_OUTPUT"
           echo "orig_lib=$ORIG_LIB" >> "$GITHUB_OUTPUT"
 
@@ -549,23 +553,6 @@ jobs:
       - name: "Item 2: Original vs Ours x64 accuracy (CER + exact lines) & speed/RSS"
         run: |
           lscpu | grep -E "Model name|Flags" || true
-          echo "Smoke-testing original Linux x64 .so via C++ spike_unload bench (1 run, debug cb):"
-          if ! SPIKE_DEBUG_CB=1 "$PWD/cpp/build/spike_unload" bench \
-            "${{ steps.fetch-models.outputs.orig_lib }}" \
-            "${{ steps.fetch-models.outputs.model_dir }}" \
-            0 1 /tmp/spike_pages/script_latn.png; then
-            echo "Original latest failed; testing version:153.05 (${{ needs.probe-cipd.outputs.linux_153_05_instance }}):"
-            if [ -n "${{ needs.probe-cipd.outputs.linux_153_05_instance }}" ]; then
-              rm -rf /tmp/screenai_models_153
-              mkdir -p /tmp/screenai_models_153
-              printf '%s %s\n' "${{ needs.probe-cipd.outputs.linux_pkg }}" "${{ needs.probe-cipd.outputs.linux_153_05_instance }}" \
-                | /tmp/cipd export -root /tmp/screenai_models_153 -ensure-file -
-              M153=$(dirname "$(find /tmp/screenai_models_153 -type d -name gocr | head -n 1)")
-              O153=$(find /tmp/screenai_models_153 -name 'libchromescreenai.so' | head -n 1)
-              SPIKE_DEBUG_CB=1 "$PWD/cpp/build/spike_unload" bench "$O153" "$M153" 0 1 /tmp/spike_pages/script_latn.png || true
-              rm -rf /tmp/screenai_models_153
-            fi
-          fi
           python3 -I tools/spike_gate.py x64_compare \
             --orig-lib "${{ steps.fetch-models.outputs.orig_lib }}" \
             --our-lib "$PWD/cpp/build/libchromescreenai.so" \
