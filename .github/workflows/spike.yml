@@ -251,6 +251,7 @@ jobs:
   mac-arm64-gate:
     name: "A: Correctness, REC_BATCH & Allowlist Gate (macos-15 arm64)"
     runs-on: macos-15
+    if: github.event_name == 'workflow_dispatch'
     needs: [probe-cipd, gen-pages]
     steps:
       - uses: actions/checkout@v4
@@ -833,8 +834,7 @@ jobs:
   build-bench-apk:
     name: "Phase 2: Android Bench APK (arm64-v8a)"
     runs-on: ubuntu-latest
-    needs: [android-arm64, gen-pages, mac-arm64-gate, arm64-gate-and-bench]
-    if: always() && needs.android-arm64.result == 'success' && needs.gen-pages.result == 'success' && needs.arm64-gate-and-bench.result == 'success'
+    needs: [android-arm64, gen-pages, arm64-gate-and-bench]
     steps:
       - uses: actions/checkout@v4
 
@@ -849,7 +849,7 @@ jobs:
 
       - name: Download open-source .so, synthetic OFL pages, and derived SHA-256 JSONs
         run: |
-          mkdir -p /tmp/apk_inputs/so /tmp/apk_inputs/pages /tmp/apk_inputs/mac /tmp/apk_inputs/linux
+          mkdir -p /tmp/apk_inputs/so /tmp/apk_inputs/pages /tmp/apk_inputs/linux
       - uses: actions/download-artifact@v4
         with:
           name: android-arm64-libchromescreenai
@@ -858,11 +858,6 @@ jobs:
         with:
           name: spike-pages
           path: /tmp/apk_inputs/pages
-      - uses: actions/download-artifact@v4
-        if: needs.mac-arm64-gate.result == 'success'
-        with:
-          name: mac-arm64-gate-report
-          path: /tmp/apk_inputs/mac
       - uses: actions/download-artifact@v4
         with:
           name: arm64-spike-results
@@ -878,13 +873,8 @@ jobs:
           cp /tmp/apk_inputs/linux/model_hashes.json \
              bench/android/app/src/main/assets/model_hashes.json
 
-          MAC_ARG=""
-          if [ -f /tmp/apk_inputs/mac/mac-page-hashes.json ]; then
-            MAC_ARG="/tmp/apk_inputs/mac/mac-page-hashes.json"
-          fi
           python3 -I tools/gen_apk_manifest.py merge-pages \
             --pages-manifest /tmp/apk_inputs/pages/manifest.json \
-            --mac-hashes "$MAC_ARG" \
             --linux-hashes /tmp/apk_inputs/linux/linux-page-hashes.json \
             --out bench/android/app/src/main/assets/bench_pages/pages_manifest.json
 

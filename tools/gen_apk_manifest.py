@@ -458,7 +458,7 @@ def cmd_rec_batch_exp(args):
     md = []
 
     if args.mode in ("mac-gate", "linux-gate"):
-        testdata = sorted(Path(args.testdata_dir).glob("*.png"))
+        testdata = sorted(Path(args.testdata_dir).rglob("*.png"))
         if args.mode == "mac-gate":
             ref_hashes = run_ocr_on_images(Path(args.orig_lib), Path(args.model_dir), testdata, {})
             ref_label = "Original (`mac-arm64`)"

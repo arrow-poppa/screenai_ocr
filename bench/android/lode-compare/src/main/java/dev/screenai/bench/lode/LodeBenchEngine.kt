@@ -22,14 +22,20 @@ class LodeBenchEngine(private val context: Context) {
     private val modelRoot: File
         get() = File(context.filesDir, "lode_models")
 
-    private fun requiredFiles(root: File): List<File> = listOf(
-        File(root, "lots_multiscript_v8_runner.binarypb"),
-        File(root, "lots_multiscript_v8_engine_patched.binarypb"),
-        File(root, "lib/arm64-v8a/liblens_ondevice_engine_base.so"),
-        File(root, "lib/arm64-v8a/liblens_ondevice_engine_play_ml.so"),
+    private fun requiredRelativePaths(): List<String> = listOf(
+        "lots_multiscript_v8_runner.binarypb",
+        "lots_multiscript_v8_engine_patched.binarypb",
+        "lib/arm64-v8a/liblens_ondevice_engine_base.so",
+        "lib/arm64-v8a/liblens_ondevice_engine_play_ml.so",
     )
 
-    fun isInstalled(): Boolean = requiredFiles(modelRoot).all { it.isFile && it.length() > 0L }
+    private fun missingRequiredFiles(root: File): List<String> =
+        requiredRelativePaths().filter { rel ->
+            val f = File(root, rel)
+            !f.isFile || f.length() <= 0L
+        }
+
+    fun isInstalled(): Boolean = missingRequiredFiles(modelRoot).isEmpty()
 
     fun deleteModels(): Boolean {
         if (initialized) destroyAndPurge()
@@ -37,16 +43,65 @@ class LodeBenchEngine(private val context: Context) {
     }
 
     /**
-     * Extracts ONLY needed arm64-v8a LODE libraries and model/config files from a user-selected
-     * SAF models.zip into app-private storage.
+     * Detects whether all non-directory entries in [uri] share a single top-level directory
+     * prefix (e.g. `screenai_models/`), returning that prefix (with trailing `/`) or `""`.
+     */
+    private fun detectSingleTopLevelPrefix(uri: Uri): String {
+        var commonTop: String? = null
+        var sawEntry = false
+        context.contentResolver.openInputStream(uri)?.use { rawIn ->
+            ZipInputStream(BufferedInputStream(rawIn)).use { zis ->
+                while (true) {
+                    val entry = zis.nextEntry ?: break
+                    val norm = entry.name.replace('\\', '/').trimStart('/')
+                    if (entry.isDirectory || norm.isEmpty() || norm.startsWith("__MACOSX/")) {
+                        zis.closeEntry()
+                        continue
+                    }
+                    sawEntry = true
+                    val slash = norm.indexOf('/')
+                    if (slash <= 0) {
+                        zis.closeEntry()
+                        return ""
+                    }
+                    val top = norm.substring(0, slash)
+                    // If top-level is already a known bundle directory ("lib", "third_party"), do not strip it.
+                    if (top == "lib" || top == "third_party") {
+                        zis.closeEntry()
+                        return ""
+                    }
+                    if (commonTop == null) {
+                        commonTop = top
+                    } else if (commonTop != top) {
+                        zis.closeEntry()
+                        return ""
+                    }
+                    zis.closeEntry()
+                }
+            }
+        } ?: error("Could not open selected zip URI")
+
+        return if (sawEntry && commonTop != null) "$commonTop/" else ""
+    }
+
+    /**
+     * Extracts the LODE bundle from a user-selected SAF `models.zip` into app-private storage.
+     * Supports both root-level zips and zips wrapped in a single top-level folder (such as
+     * `screenai_models/`). Keeps all bundle files except `lib/<abi>/` where `abi != arm64-v8a`.
      */
     fun importFromZipUri(uri: Uri, onProgress: (String) -> Unit): Result<Int> = runCatching {
         val root = modelRoot
         if (root.exists()) root.deleteRecursively()
         root.mkdirs()
 
+        val stripPrefix = detectSingleTopLevelPrefix(uri)
+        if (stripPrefix.isNotEmpty()) {
+            onProgress("Detected top-level folder '$stripPrefix'; stripping prefix...")
+        }
+
         val canonicalRoot = root.canonicalPath
         var extracted = 0
+        var totalBytes = 0L
 
         context.contentResolver.openInputStream(uri)?.use { rawIn ->
             ZipInputStream(BufferedInputStream(rawIn)).use { zis ->
@@ -57,47 +112,65 @@ class LodeBenchEngine(private val context: Context) {
                         zis.closeEntry()
                         continue
                     }
-                    val cleanName = entry.name.trimStart('/')
-                    // Skip other ABIs and hidden metadata; keep arm64-v8a libs and model/config files.
-                    val keep = when {
-                        cleanName.startsWith("lib/") -> cleanName.startsWith("lib/arm64-v8a/")
-                        cleanName.startsWith("third_party/lens/") -> true
-                        cleanName.endsWith(".binarypb") -> true
-                        else -> false
-                    }
-                    if (!keep) {
+                    val rawName = entry.name.replace('\\', '/').trimStart('/')
+                    if (rawName.isEmpty() || rawName.startsWith("__MACOSX/")) {
                         zis.closeEntry()
                         continue
                     }
 
-                    val outFile = File(root, cleanName)
-                    if (!outFile.canonicalPath.startsWith(canonicalRoot + File.separator)) {
-                        throw SecurityException("Zip path traversal blocked: $cleanName")
+                    val relName = if (stripPrefix.isNotEmpty() && rawName.startsWith(stripPrefix)) {
+                        rawName.removePrefix(stripPrefix)
+                    } else {
+                        rawName
                     }
+                    if (relName.isEmpty()) {
+                        zis.closeEntry()
+                        continue
+                    }
+
+                    // Keep everything in the bundle except lib/<abi>/ for non-arm64-v8a ABIs.
+                    if (relName.startsWith("lib/") && !relName.startsWith("lib/arm64-v8a/")) {
+                        zis.closeEntry()
+                        continue
+                    }
+
+                    // Zip-slip canonical-path check AFTER stripping prefix.
+                    val outFile = File(root, relName)
+                    if (!outFile.canonicalPath.startsWith(canonicalRoot + File.separator)) {
+                        throw SecurityException("Zip path traversal blocked: $relName")
+                    }
+
                     outFile.parentFile?.mkdirs()
                     FileOutputStream(outFile).use { fos ->
                         while (true) {
                             val n = zis.read(buf)
                             if (n <= 0) break
+                            totalBytes += n
+                            if (totalBytes > MAX_EXTRACTED_BYTES) {
+                                throw SecurityException(
+                                    "Extracted bundle exceeds ${MAX_EXTRACTED_BYTES / (1024 * 1024)} MiB safety cap"
+                                )
+                            }
                             fos.write(buf, 0, n)
                         }
                     }
-                    if (cleanName.endsWith(".so")) {
+                    if (relName.endsWith(".so")) {
                         outFile.setReadable(true, false)
                         outFile.setExecutable(true, false)
                         outFile.setWritable(false, false)
                     }
                     extracted++
-                    if (extracted % 10 == 0) {
-                        onProgress("Extracted $extracted LODE files...")
+                    if (extracted % 15 == 0) {
+                        onProgress("Extracted $extracted LODE files (${totalBytes / (1024 * 1024)} MiB)...")
                     }
                     zis.closeEntry()
                 }
             }
         } ?: error("Could not open selected zip URI")
 
-        if (!isInstalled()) {
-            error("Selected zip is missing required arm64-v8a LODE files")
+        val missing = missingRequiredFiles(root)
+        if (missing.isNotEmpty()) {
+            error("Selected zip is missing required arm64-v8a LODE files: ${missing.joinToString(", ")}")
         }
         patchRunnerDataDir(root)
         extracted
@@ -161,9 +234,7 @@ class LodeBenchEngine(private val context: Context) {
 
         val engineNeedle = byteArrayOf(
             0x0A, 0x3E, 0x0A, 0x15,
-            *'o'.code.toByte().let {
-                "ocr_subgraph_template".toByteArray(Charsets.UTF_8)
-            },
+            *"ocr_subgraph_template".toByteArray(Charsets.UTF_8),
             0x12, 0x25, 0x0A, 0x23,
             *"lots_multiscript_v8_engine.binarypb".toByteArray(Charsets.UTF_8),
         )
@@ -251,5 +322,6 @@ class LodeBenchEngine(private val context: Context) {
 
     companion object {
         private const val TAG = "LodeBenchEngine"
+        private const val MAX_EXTRACTED_BYTES = 256L * 1024L * 1024L
     }
 }
