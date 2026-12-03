@@ -2,12 +2,13 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 <resources>
     <string name="app_name">ScreenAI Bench (5F)</string>
-    <string name="btn_download">Download models</string>
-    <string name="btn_delete">Delete models</string>
+    <string name="packs_header">Language Packs (Base/Latin always required; tap Delete per script):</string>
+    <string name="btn_download_selected">Download sel.</string>
+    <string name="btn_download_all">Download all</string>
+    <string name="btn_delete_all">Delete all</string>
     <string name="btn_run_all">Run all</string>
     <string name="btn_copy">Copy results</string>
     <string name="btn_import_lode">Import LODE zip</string>
-    <string name="btn_compare_lode">Compare LODE</string>
-    <string name="btn_gallery_compare">Gallery side-by-side (ScreenAI vs LODE)</string>
-    <string name="results_hint">Markdown results will appear here...</string>
+    <string name="btn_gallery_compare">Gallery side-by-side</string>
+    <string name="results_hint">Markdown comparison results will appear here...</string>
 </resources>

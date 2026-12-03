@@ -28,12 +28,16 @@ import java.util.Locale
 data class BenchPage(
     val file: String,
     val category: String,
+    val lang: String,
     val script: String,
+    val layout: String,
     val width: Int,
     val height: Int,
     val groundTruth: String,
     val macArm64Sha256: String,
+    val macArm64BaseSha256: String,
     val linuxArm64Sha256: String,
+    val linuxArm64BaseSha256: String,
 )
 
 data class BenchConfig(
@@ -42,7 +46,8 @@ data class BenchConfig(
     val pool: Int,
     val lightMode: Boolean,
     val shared: Boolean,
-    val fullPageSet: Boolean = false,
+    val recBatch: Int = 8,
+    val enabledScripts: String? = "NONE",
 )
 
 data class ConfigResult(
@@ -60,10 +65,28 @@ data class ConfigResult(
     val pssAfterPurge: MemSample,
     val pssAfterReinitPage: MemSample,
     val purgeRc: Int,
-    val macMatches: Int?,
-    val linuxMatches: Int?,
-    val jaCerPct: Double?,
-    val latnCerPct: Double?,
+    val perLangCerPct: Map<String, Double>,
+)
+
+data class EngineCompareRow(
+    val engineName: String,
+    val initMs: Double,
+    val firstPageMs: Double,
+    val medianPageMs: Double,
+    val pssStart: MemSample,
+    val pssAfterInit: MemSample,
+    val pssAfterFirst: MemSample,
+    val pssPeak: MemSample,
+    val pssAfterUnload: MemSample,
+    val perLangCerPct: Map<String, Double>,
+)
+
+data class AllowlistCompareResult(
+    val allEnabledPeakPssMb: Double,
+    val allEnabledMeanCerPct: Double,
+    val scopedPeakPssMb: Double,
+    val scopedMeanCerPct: Double,
+    val installedCount: Int,
 )
 
 data class IsolationResult(
@@ -78,24 +101,10 @@ data class IsolationResult(
     val error: String?,
 )
 
-data class LodeBenchResult(
-    val pageCount: Int,
-    val coldInitMs: Double,
-    val firstPageMs: Double,
-    val medianPageMs: Double,
-    val pssBefore: MemSample,
-    val pssAfterInit: MemSample,
-    val pssAfterFirst: MemSample,
-    val pssPeak: MemSample,
-    val pssAfterDestroyPurge: MemSample,
-    val jaCerPct: Double,
-    val latnCerPct: Double,
-    val screenAiJaCerPct: Double?,
-    val screenAiLatnCerPct: Double?,
-    val error: String?,
-)
-
 object BenchRunner {
+    // Updated after CI SCREENAI_REC_BATCH experiment if needed.
+    val EXPOSED_REC_BATCHES = listOf(4, 2, 1)
+
     fun loadPages(context: Context): List<BenchPage> {
         val text = context.assets.open("bench_pages/pages_manifest.json")
             .bufferedReader().use { it.readText() }
@@ -108,12 +117,16 @@ object BenchRunner {
                 BenchPage(
                     file = o.getString("file"),
                     category = o.optString("category", ""),
+                    lang = o.optString("lang", ""),
                     script = o.optString("script", ""),
+                    layout = o.optString("layout", ""),
                     width = o.optInt("width", 0),
                     height = o.optInt("height", 0),
                     groundTruth = o.optString("ground_truth", ""),
                     macArm64Sha256 = o.optString("mac_arm64_sha256", ""),
+                    macArm64BaseSha256 = o.optString("mac_arm64_base_sha256", ""),
                     linuxArm64Sha256 = o.optString("linux_arm64_sha256", ""),
+                    linuxArm64BaseSha256 = o.optString("linux_arm64_base_sha256", ""),
                 )
             )
         }
@@ -132,16 +145,21 @@ object BenchRunner {
         }
     }
 
-    suspend fun runAllScreenAi(
+    suspend fun runAll(
         context: Context,
         onProgress: (String) -> Unit,
     ): String {
         val device = MemoryMetrics.deviceSummary(context)
         val modelManifest = CipdRangeDownloader.loadManifest(context)
         val modelDir = CipdRangeDownloader.modelsDir(context).absolutePath
+        val installed = CipdRangeDownloader.installedScripts(context)
         val allPages = loadPages(context)
-        val benchPages = allPages.filter { it.category == "ja" || it.category == "latn" }
-            .ifEmpty { allPages }
+
+        val euroLatn = allPages.filter { it.category == "euro_latn" }
+        val euroCyrl = allPages.filter { it.category == "euro_cyrl" }
+        val euroGrek = allPages.filter { it.category == "euro_grek" }
+        val euroAll = euroLatn + euroCyrl + euroGrek
+        val jaPages = allPages.filter { it.category == "ja" }
 
         if (!ScreenAiNative.ensureLoaded(context)) {
             throw IllegalStateException("Failed to load libchromescreenai.so")
@@ -149,29 +167,186 @@ object BenchRunner {
         val libVer = ScreenAiNative.nativeGetVersion()
         val appStartMem = MemoryMetrics.sampleSelf()
 
-        val configs = listOf(
-            BenchConfig("4t/4p light=off shared=on", 4, 4, lightMode = false, shared = true, fullPageSet = true),
-            BenchConfig("4t/4p light=on  shared=on", 4, 4, lightMode = true, shared = true),
-            BenchConfig("2t/2p light=off shared=on", 2, 2, lightMode = false, shared = true),
-            BenchConfig("2t/2p light=on  shared=on", 2, 2, lightMode = true, shared = true),
-            BenchConfig("1t/1p light=off shared=on", 1, 1, lightMode = false, shared = true),
-            BenchConfig("1t/1p light=on  shared=on", 1, 1, lightMode = true, shared = true),
-            BenchConfig("4t/4p light=off shared=off (baseline)", 4, 4, lightMode = false, shared = false),
+        // 1. Correctness hash check across all European (+ JA if installed) pages
+        val correctnessPages = euroAll + if ("Jpan" in installed) jaPages else emptyList()
+        onProgress("Checking mac-arm64 & linux-arm64 hash parity on ${correctnessPages.size} pages...")
+        val (macMatches, linuxMatches, saEuroCompare) = runCorrectnessAndEuroSummary(
+            context, modelDir, installed, euroAll, correctnessPages,
         )
 
-        val results = ArrayList<ConfigResult>(configs.size)
-        for ((idx, cfg) in configs.withIndex()) {
-            val pagesToRun = if (cfg.fullPageSet) allPages else benchPages
-            onProgress("Running config ${idx + 1}/${configs.size}: ${cfg.label} (${pagesToRun.size} pages)...")
-            results.add(runSingleConfig(context, modelDir, cfg, pagesToRun, onProgress))
+        // 2. Primary Latin benchmark matrix (no light on/off for Latin; includes REC_BATCH configs)
+        val latinConfigs = mutableListOf(
+            BenchConfig("4t/4p shared=on batch=8", 4, 4, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
+            BenchConfig("2t/2p shared=on batch=8", 2, 2, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
+            BenchConfig("1t/1p shared=on batch=8", 1, 1, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
+            BenchConfig("4t/4p shared=off batch=8 (base)", 4, 4, lightMode = false, shared = false, recBatch = 8, enabledScripts = "NONE"),
+        )
+        for (b in EXPOSED_REC_BATCHES) {
+            latinConfigs.add(
+                BenchConfig("2t/2p shared=on batch=$b", 2, 2, lightMode = false, shared = true, recBatch = b, enabledScripts = "NONE")
+            )
         }
 
+        val latinResults = ArrayList<ConfigResult>(latinConfigs.size)
+        for ((idx, cfg) in latinConfigs.withIndex()) {
+            onProgress("ScreenAI Latin ${idx + 1}/${latinConfigs.size}: ${cfg.label}...")
+            latinResults.add(runSingleConfig(context, modelDir, cfg, euroLatn, onProgress))
+        }
+
+        // 3. Optional Japanese light=off vs light=on (only if Jpan pack is downloaded)
+        val jaResults = ArrayList<ConfigResult>()
+        if ("Jpan" in installed && jaPages.isNotEmpty()) {
+            val jaCfgs = listOf(
+                BenchConfig("Jpan 2t/2p light=off shared=on", 2, 2, lightMode = false, shared = true, recBatch = 4, enabledScripts = "Jpan"),
+                BenchConfig("Jpan 2t/2p light=on  shared=on", 2, 2, lightMode = true, shared = true, recBatch = 4, enabledScripts = "Jpan"),
+            )
+            for (cfg in jaCfgs) {
+                onProgress("ScreenAI Optional Jpan: ${cfg.label}...")
+                jaResults.add(runSingleConfig(context, modelDir, cfg, jaPages, onProgress))
+            }
+        }
+
+        // 4. Download != Load (SCREENAI_ENABLED_SCRIPTS): all enabled vs scoped per page script
+        onProgress("Measuring allowlist: all downloaded enabled vs scoped per-language...")
+        val allowlistCompare = runAllowlistComparison(context, modelDir, installed, euroAll)
+
+        // 5. Official ML Kit (Latin) on the exact same European pages
+        onProgress("Running official ML Kit (Latin) on ${euroAll.size} European pages...")
+        val mlKitRow = runMlKitBench(context, euroAll, onProgress)
+
+        // 6. Optional LODE (if user imported models.zip via SAF)
+        val lodeRow = if (LodeBenchEngine(context).isInstalled()) {
+            onProgress("Running imported LODE on ${euroAll.size} European pages...")
+            runLodeBench(context, euroAll, onProgress)
+        } else {
+            null
+        }
+
+        // 7. Process isolation (:ocr remote service)
         onProgress("Running :ocr isolated process test...")
-        val isoPage = benchPages.firstOrNull { it.file.startsWith("ja_vertical_dense_1600") }
-            ?: benchPages.first()
+        val isoPage = euroLatn.firstOrNull() ?: allPages.first()
         val isolation = runIsolationTest(context, modelDir, isoPage)
 
-        return formatScreenAiReport(device, libVer, modelManifest, appStartMem, allPages.size, results, isolation)
+        return formatFullReport(
+            device = device,
+            libVer = libVer,
+            manifest = modelManifest,
+            installed = installed,
+            appStartMem = appStartMem,
+            correctnessTotal = correctnessPages.size,
+            macMatches = macMatches,
+            linuxMatches = linuxMatches,
+            latinResults = latinResults,
+            jaResults = jaResults,
+            allowlistCompare = allowlistCompare,
+            saRow = saEuroCompare,
+            mlKitRow = mlKitRow,
+            lodeRow = lodeRow,
+            isolation = isolation,
+        )
+    }
+
+    private suspend fun runCorrectnessAndEuroSummary(
+        context: Context,
+        modelDir: String,
+        installed: Set<String>,
+        euroAll: List<BenchPage>,
+        correctnessPages: List<BenchPage>,
+    ): Triple<Int, Int, EngineCompareRow> {
+        ScreenAiNative.nativeUninit()
+        ScreenAiNative.nativeMalloptPurge()
+        System.gc()
+        delay(100)
+
+        val pssStart = MemoryMetrics.sampleSelf()
+        ScreenAiNative.configureEnv(
+            numThreads = 2,
+            poolSize = 2,
+            sharedModel = true,
+            sharedWeightsCache = true,
+            recBatch = 8,
+            enabledScripts = null, // enable whatever is downloaded
+        )
+        val tInit0 = System.nanoTime()
+        if (!ScreenAiNative.nativeInit(modelDir)) {
+            throw IllegalStateException("InitOCRUsingCallback failed")
+        }
+        val initMs = (System.nanoTime() - tInit0) / 1e6
+        ScreenAiNative.nativeSetLightMode(false)
+        val pssAfterInit = MemoryMetrics.sampleSelf()
+
+        var peak = pssAfterInit
+        var pssFirst = pssAfterInit
+        val sampler = CoroutineScope(Dispatchers.Default).launch {
+            while (isActive) {
+                val s = MemoryMetrics.sampleSelf()
+                if (s.totalPssKb > peak.totalPssKb) peak = s
+                delay(50)
+            }
+        }
+
+        var macMatches = 0
+        var linuxMatches = 0
+        val euroTimes = ArrayList<Double>()
+        val perLangCers = LinkedHashMap<String, MutableList<Double>>()
+        val euroFileSet = euroAll.map { it.file }.toSet()
+
+        try {
+            for ((i, page) in correctnessPages.withIndex()) {
+                val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
+                val rgba = ScreenAiNative.bitmapToRgbaBytes(bmp)
+                val w = bmp.width
+                val h = bmp.height
+                bmp.recycle()
+
+                val t0 = System.nanoTime()
+                val pb = ScreenAiNative.nativePerformOcr(rgba, w, h)
+                    ?: throw IllegalStateException("PerformOCR null on ${page.file}")
+                val ms = (System.nanoTime() - t0) / 1e6
+
+                val s = MemoryMetrics.sampleSelf()
+                if (i == 0) pssFirst = s
+                if (s.totalPssKb > peak.totalPssKb) peak = s
+
+                val sha = ScreenAiNative.sha256Hex(pb)
+                val hasPack = page.script == "Latn" || page.script in installed
+                val expectedMac = if (hasPack) page.macArm64Sha256 else page.macArm64BaseSha256
+                val expectedLinux = if (hasPack) page.linuxArm64Sha256 else page.linuxArm64BaseSha256
+                if (sha == expectedMac) macMatches++
+                if (sha == expectedLinux) linuxMatches++
+
+                if (page.file in euroFileSet) {
+                    euroTimes.add(ms)
+                    if (page.groundTruth.isNotEmpty()) {
+                        val hyp = ScreenAiNative.decodeVisualAnnotationLines(pb).joinToString("")
+                        val c = CerUtils.cer(page.groundTruth, hyp) * 100.0
+                        perLangCers.getOrPut(page.lang) { ArrayList() }.add(c)
+                    }
+                }
+            }
+        } finally {
+            sampler.cancel()
+        }
+
+        ScreenAiNative.nativeUninit()
+        ScreenAiNative.nativeMalloptPurge()
+        System.gc()
+        delay(150)
+        val pssAfterUnload = MemoryMetrics.sampleSelf()
+
+        val row = EngineCompareRow(
+            engineName = "ScreenAI (2t/2p shared)",
+            initMs = initMs,
+            firstPageMs = euroTimes.firstOrNull() ?: 0.0,
+            medianPageMs = medianOf(euroTimes),
+            pssStart = pssStart,
+            pssAfterInit = pssAfterInit,
+            pssAfterFirst = pssFirst,
+            pssPeak = peak,
+            pssAfterUnload = pssAfterUnload,
+            perLangCerPct = perLangCers.mapValues { it.value.average() },
+        )
+        return Triple(macMatches, linuxMatches, row)
     }
 
     private suspend fun runSingleConfig(
@@ -192,6 +367,8 @@ object BenchRunner {
             poolSize = cfg.pool,
             sharedModel = cfg.shared,
             sharedWeightsCache = cfg.shared,
+            recBatch = cfg.recBatch,
+            enabledScripts = cfg.enabledScripts,
         )
 
         val tInit0 = System.nanoTime()
@@ -213,10 +390,7 @@ object BenchRunner {
 
         val pageTimes = ArrayList<Double>(pages.size)
         var pssAfterFirst = pssAfterInit
-        var macMatches = 0
-        var linuxMatches = 0
-        val jaCers = ArrayList<Double>()
-        val latnCers = ArrayList<Double>()
+        val perLang = LinkedHashMap<String, MutableList<Double>>()
 
         try {
             for ((i, page) in pages.withIndex()) {
@@ -236,33 +410,24 @@ object BenchRunner {
                 if (i == 0) pssAfterFirst = s
                 if (s.totalPssKb > peakMem.totalPssKb) peakMem = s
 
-                if (cfg.fullPageSet) {
-                    val sha = ScreenAiNative.sha256Hex(pb)
-                    if (sha == page.macArm64Sha256) macMatches++
-                    if (sha == page.linuxArm64Sha256) linuxMatches++
-                    if (page.groundTruth.isNotEmpty()) {
-                        val hyp = ScreenAiNative.decodeVisualAnnotationLines(pb).joinToString("")
-                        val c = CerUtils.cer(page.groundTruth, hyp)
-                        if (page.category == "ja") jaCers.add(c)
-                        else if (page.category == "latn") latnCers.add(c)
-                    }
+                if (page.groundTruth.isNotEmpty()) {
+                    val hyp = ScreenAiNative.decodeVisualAnnotationLines(pb).joinToString("")
+                    perLang.getOrPut(page.lang) { ArrayList() }.add(CerUtils.cer(page.groundTruth, hyp) * 100.0)
                 }
-                if ((i + 1) % 5 == 0 || i == pages.lastIndex) {
-                    onProgress("${cfg.label}: page ${i + 1}/${pages.size} (${"%.0f".format(Locale.US, elapsedMs)} ms)")
+                if ((i + 1) % 3 == 0 || i == pages.lastIndex) {
+                    onProgress("${cfg.label}: ${i + 1}/${pages.size} (${"%.0f".format(Locale.US, elapsedMs)} ms)")
                 }
             }
         } finally {
             samplerJob.cancel()
         }
 
-        // Uninitialize + M_PURGE
         ScreenAiNative.nativeUninit()
         val purgeRc = ScreenAiNative.nativeMalloptPurge()
         System.gc()
         delay(150)
         val pssAfterPurge = MemoryMetrics.sampleSelf()
 
-        // Re-init + 1 page
         val tReinit0 = System.nanoTime()
         if (!ScreenAiNative.nativeInit(modelDir)) {
             throw IllegalStateException("Re-init failed for ${cfg.label}")
@@ -282,23 +447,15 @@ object BenchRunner {
         val reinitPageMs = (System.nanoTime() - tRePage0) / 1e6
         val pssAfterReinitPage = MemoryMetrics.sampleSelf()
 
-        // Clean up before next config
         ScreenAiNative.nativeUninit()
         ScreenAiNative.nativeMalloptPurge()
-
-        val sorted = pageTimes.sorted()
-        val median = if (sorted.size % 2 == 1) {
-            sorted[sorted.size / 2]
-        } else {
-            (sorted[sorted.size / 2 - 1] + sorted[sorted.size / 2]) / 2.0
-        }
 
         return ConfigResult(
             config = cfg,
             pageCount = pages.size,
             coldInitMs = coldInitMs,
             firstPageMs = pageTimes.first(),
-            medianPageMs = median,
+            medianPageMs = medianOf(pageTimes),
             reinitMs = reinitMs,
             reinitPageMs = reinitPageMs,
             pssStart = pssStart,
@@ -308,10 +465,219 @@ object BenchRunner {
             pssAfterPurge = pssAfterPurge,
             pssAfterReinitPage = pssAfterReinitPage,
             purgeRc = purgeRc,
-            macMatches = if (cfg.fullPageSet) macMatches else null,
-            linuxMatches = if (cfg.fullPageSet) linuxMatches else null,
-            jaCerPct = if (jaCers.isNotEmpty()) jaCers.average() * 100.0 else null,
-            latnCerPct = if (latnCers.isNotEmpty()) latnCers.average() * 100.0 else null,
+            perLangCerPct = perLang.mapValues { it.value.average() },
+        )
+    }
+
+    private suspend fun runAllowlistComparison(
+        context: Context,
+        modelDir: String,
+        installed: Set<String>,
+        euroAll: List<BenchPage>,
+    ): AllowlistCompareResult {
+        // (a) All downloaded scripts enabled in one engine instance
+        ScreenAiNative.nativeUninit()
+        ScreenAiNative.nativeMalloptPurge()
+        System.gc()
+        delay(100)
+        ScreenAiNative.configureEnv(2, 2, sharedModel = true, sharedWeightsCache = true, recBatch = 4, enabledScripts = null)
+        ScreenAiNative.nativeInit(modelDir)
+        ScreenAiNative.nativeSetLightMode(false)
+        var peakAll = MemoryMetrics.sampleSelf()
+        val cersAll = ArrayList<Double>()
+        for (page in euroAll) {
+            val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
+            val rgba = ScreenAiNative.bitmapToRgbaBytes(bmp)
+            val pb = ScreenAiNative.nativePerformOcr(rgba, bmp.width, bmp.height)
+            bmp.recycle()
+            val s = MemoryMetrics.sampleSelf()
+            if (s.totalPssKb > peakAll.totalPssKb) peakAll = s
+            if (pb != null && page.groundTruth.isNotEmpty()) {
+                val hyp = ScreenAiNative.decodeVisualAnnotationLines(pb).joinToString("")
+                cersAll.add(CerUtils.cer(page.groundTruth, hyp) * 100.0)
+            }
+        }
+        ScreenAiNative.nativeUninit()
+        ScreenAiNative.nativeMalloptPurge()
+        System.gc()
+        delay(100)
+
+        // (b) Scoped per-script allowlist: only the page's own script enabled (Latn -> NONE)
+        var peakScoped = MemoryMetrics.sampleSelf()
+        val cersScoped = ArrayList<Double>()
+        val byScript = euroAll.groupBy { if (it.script == "Latn") "NONE" else it.script }
+        for ((allow, pages) in byScript) {
+            ScreenAiNative.configureEnv(2, 2, sharedModel = true, sharedWeightsCache = true, recBatch = 4, enabledScripts = allow)
+            ScreenAiNative.nativeInit(modelDir)
+            ScreenAiNative.nativeSetLightMode(false)
+            for (page in pages) {
+                val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
+                val rgba = ScreenAiNative.bitmapToRgbaBytes(bmp)
+                val pb = ScreenAiNative.nativePerformOcr(rgba, bmp.width, bmp.height)
+                bmp.recycle()
+                val s = MemoryMetrics.sampleSelf()
+                if (s.totalPssKb > peakScoped.totalPssKb) peakScoped = s
+                if (pb != null && page.groundTruth.isNotEmpty()) {
+                    val hyp = ScreenAiNative.decodeVisualAnnotationLines(pb).joinToString("")
+                    cersScoped.add(CerUtils.cer(page.groundTruth, hyp) * 100.0)
+                }
+            }
+            ScreenAiNative.nativeUninit()
+            ScreenAiNative.nativeMalloptPurge()
+            System.gc()
+            delay(80)
+        }
+
+        return AllowlistCompareResult(
+            allEnabledPeakPssMb = peakAll.pssMb(),
+            allEnabledMeanCerPct = if (cersAll.isNotEmpty()) cersAll.average() else Double.NaN,
+            scopedPeakPssMb = peakScoped.pssMb(),
+            scopedMeanCerPct = if (cersScoped.isNotEmpty()) cersScoped.average() else Double.NaN,
+            installedCount = installed.size,
+        )
+    }
+
+    private suspend fun runMlKitBench(
+        context: Context,
+        pages: List<BenchPage>,
+        onProgress: (String) -> Unit,
+    ): EngineCompareRow {
+        System.gc()
+        delay(150)
+        val pssStart = MemoryMetrics.sampleSelf()
+
+        val engine = MlKitBenchEngine()
+        val tInit0 = System.nanoTime()
+        engine.init()
+        val initMs = (System.nanoTime() - tInit0) / 1e6
+        val pssAfterInit = MemoryMetrics.sampleSelf()
+
+        var peak = pssAfterInit
+        var pssFirst = pssAfterInit
+        val sampler = CoroutineScope(Dispatchers.Default).launch {
+            while (isActive) {
+                val s = MemoryMetrics.sampleSelf()
+                if (s.totalPssKb > peak.totalPssKb) peak = s
+                delay(50)
+            }
+        }
+
+        val times = ArrayList<Double>(pages.size)
+        val perLang = LinkedHashMap<String, MutableList<Double>>()
+        try {
+            for ((i, page) in pages.withIndex()) {
+                val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
+                val t0 = System.nanoTime()
+                val lines = try {
+                    engine.recognize(bmp)
+                } finally {
+                    bmp.recycle()
+                }
+                val ms = (System.nanoTime() - t0) / 1e6
+                times.add(ms)
+                val s = MemoryMetrics.sampleSelf()
+                if (i == 0) pssFirst = s
+                if (s.totalPssKb > peak.totalPssKb) peak = s
+                if (page.groundTruth.isNotEmpty()) {
+                    perLang.getOrPut(page.lang) { ArrayList() }.add(
+                        CerUtils.cer(page.groundTruth, lines.joinToString("")) * 100.0
+                    )
+                }
+                onProgress("ML Kit (Latin): ${i + 1}/${pages.size} (${"%.0f".format(Locale.US, ms)} ms)")
+            }
+        } finally {
+            sampler.cancel()
+        }
+
+        engine.closeAndPurge()
+        System.gc()
+        delay(200)
+        val pssAfterUnload = MemoryMetrics.sampleSelf()
+
+        return EngineCompareRow(
+            engineName = "ML Kit (Latin)",
+            initMs = initMs,
+            firstPageMs = times.firstOrNull() ?: 0.0,
+            medianPageMs = medianOf(times),
+            pssStart = pssStart,
+            pssAfterInit = pssAfterInit,
+            pssAfterFirst = pssFirst,
+            pssPeak = peak,
+            pssAfterUnload = pssAfterUnload,
+            perLangCerPct = perLang.mapValues { it.value.average() },
+        )
+    }
+
+    private suspend fun runLodeBench(
+        context: Context,
+        pages: List<BenchPage>,
+        onProgress: (String) -> Unit,
+    ): EngineCompareRow? {
+        val lode = LodeBenchEngine(context)
+        if (!lode.isInstalled()) return null
+
+        System.gc()
+        delay(150)
+        val pssStart = MemoryMetrics.sampleSelf()
+
+        val tInit0 = System.nanoTime()
+        if (!lode.init()) return null
+        val initMs = (System.nanoTime() - tInit0) / 1e6
+        val pssAfterInit = MemoryMetrics.sampleSelf()
+
+        var peak = pssAfterInit
+        var pssFirst = pssAfterInit
+        val sampler = CoroutineScope(Dispatchers.Default).launch {
+            while (isActive) {
+                val s = MemoryMetrics.sampleSelf()
+                if (s.totalPssKb > peak.totalPssKb) peak = s
+                delay(50)
+            }
+        }
+
+        val times = ArrayList<Double>(pages.size)
+        val perLang = LinkedHashMap<String, MutableList<Double>>()
+        try {
+            for ((i, page) in pages.withIndex()) {
+                val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
+                val t0 = System.nanoTime()
+                val lines = try {
+                    lode.recognize(bmp)
+                } finally {
+                    bmp.recycle()
+                }
+                val ms = (System.nanoTime() - t0) / 1e6
+                times.add(ms)
+                val s = MemoryMetrics.sampleSelf()
+                if (i == 0) pssFirst = s
+                if (s.totalPssKb > peak.totalPssKb) peak = s
+                if (page.groundTruth.isNotEmpty()) {
+                    perLang.getOrPut(page.lang) { ArrayList() }.add(
+                        CerUtils.cer(page.groundTruth, lines.joinToString("")) * 100.0
+                    )
+                }
+                onProgress("LODE: ${i + 1}/${pages.size} (${"%.0f".format(Locale.US, ms)} ms)")
+            }
+        } finally {
+            sampler.cancel()
+        }
+
+        lode.destroyAndPurge()
+        System.gc()
+        delay(200)
+        val pssAfterUnload = MemoryMetrics.sampleSelf()
+
+        return EngineCompareRow(
+            engineName = "LODE (imported)",
+            initMs = initMs,
+            firstPageMs = times.firstOrNull() ?: 0.0,
+            medianPageMs = medianOf(times),
+            pssStart = pssStart,
+            pssAfterInit = pssAfterInit,
+            pssAfterFirst = pssFirst,
+            pssPeak = peak,
+            pssAfterUnload = pssAfterUnload,
+            perLangCerPct = perLang.mapValues { it.value.average() },
         )
     }
 
@@ -333,17 +699,12 @@ object BenchRunner {
             override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
                 if (!connected.isCompleted) connected.complete(Messenger(service))
             }
-
             override fun onServiceDisconnected(name: ComponentName?) {}
         }
 
         val intent = Intent(context, OcrRemoteService::class.java)
-        val bound = context.bindService(intent, conn, Context.BIND_AUTO_CREATE)
-        if (!bound) {
-            return IsolationResult(
-                mainBefore, mainBefore, mainBefore, 0, 0L, 0.0, 0.0, false,
-                "bindService failed",
-            )
+        if (!context.bindService(intent, conn, Context.BIND_AUTO_CREATE)) {
+            return IsolationResult(mainBefore, mainBefore, mainBefore, 0, 0L, 0.0, 0.0, false, "bindService failed")
         }
 
         return try {
@@ -367,15 +728,8 @@ object BenchRunner {
             val res = withTimeout(60_000) { replyDeferred.await() }
             val mainDuring = MemoryMetrics.sampleSelf()
 
-            // Ask child to kill itself, then unbind & stopService.
-            try {
-                remote.send(Message.obtain(null, OcrRemoteService.MSG_KILL_SELF))
-            } catch (_: Throwable) {
-            }
-            try {
-                context.unbindService(conn)
-            } catch (_: Throwable) {
-            }
+            try { remote.send(Message.obtain(null, OcrRemoteService.MSG_KILL_SELF)) } catch (_: Throwable) {}
+            try { context.unbindService(conn) } catch (_: Throwable) {}
             context.stopService(intent)
             delay(400)
             System.gc()
@@ -393,237 +747,131 @@ object BenchRunner {
                 childNativeHeapKb = res.getLong(OcrRemoteService.KEY_CHILD_NATIVE_HEAP_KB, 0L),
                 childInitMs = res.getDouble(OcrRemoteService.KEY_INIT_MS, 0.0),
                 childOcrMs = res.getDouble(OcrRemoteService.KEY_OCR_MS, 0.0),
-                childMatchedMac = sha.isNotEmpty() && sha == page.macArm64Sha256,
+                childMatchedMac = sha.isNotEmpty() && (sha == page.macArm64Sha256 || sha == page.macArm64BaseSha256),
                 error = err,
             )
         } catch (t: Throwable) {
-            try {
-                context.unbindService(conn)
-            } catch (_: Throwable) {
-            }
+            try { context.unbindService(conn) } catch (_: Throwable) {}
             context.stopService(intent)
-            IsolationResult(
-                mainBefore, MemoryMetrics.sampleSelf(), MemoryMetrics.sampleSelf(),
-                0, 0L, 0.0, 0.0, false, t.message ?: t.toString(),
-            )
+            IsolationResult(mainBefore, MemoryMetrics.sampleSelf(), MemoryMetrics.sampleSelf(), 0, 0L, 0.0, 0.0, false, t.message ?: t.toString())
         }
     }
 
-    suspend fun runLodeComparison(
-        context: Context,
-        onProgress: (String) -> Unit,
-    ): String {
-        val device = MemoryMetrics.deviceSummary(context)
-        val allPages = loadPages(context)
-        val benchPages = allPages.filter { it.category == "ja" || it.category == "latn" }
-            .ifEmpty { allPages }
-
-        // Optional ScreenAI baseline CER on the same pages if models are downloaded.
-        var saJaCer: Double? = null
-        var saLatnCer: Double? = null
-        var saInitMs: Double? = null
-        var saMedianMs: Double? = null
-        var saPeakPssMb: Double? = null
-        if (CipdRangeDownloader.areModelsPresent(context) && ScreenAiNative.ensureLoaded(context)) {
-            onProgress("Running ScreenAI (2t/2p shared) baseline on ${benchPages.size} pages...")
-            val res = runSingleConfig(
-                context,
-                CipdRangeDownloader.modelsDir(context).absolutePath,
-                BenchConfig("2t/2p light=off shared=on", 2, 2, lightMode = false, shared = true, fullPageSet = true),
-                benchPages,
-                onProgress,
-            )
-            saJaCer = res.jaCerPct
-            saLatnCer = res.latnCerPct
-            saInitMs = res.coldInitMs
-            saMedianMs = res.medianPageMs
-            saPeakPssMb = res.pssPeak.pssMb()
-        }
-
-        val lode = LodeBenchEngine(context)
-        if (!lode.isInstalled()) {
-            throw IllegalStateException("LODE models not imported yet. Select models.zip first.")
-        }
-
-        System.gc()
-        delay(150)
-        val pssBefore = MemoryMetrics.sampleSelf()
-
-        onProgress("Initializing LODE engine...")
-        val tInit0 = System.nanoTime()
-        val ok = lode.init()
-        val coldInitMs = (System.nanoTime() - tInit0) / 1e6
-        if (!ok) {
-            throw IllegalStateException("LODE init() failed (check logcat for LENS_OCR / LensAssetInit)")
-        }
-        val pssAfterInit = MemoryMetrics.sampleSelf()
-        var peakMem = pssAfterInit
-        var pssAfterFirst = pssAfterInit
-
-        val samplerJob: Job = CoroutineScope(Dispatchers.Default).launch {
-            while (isActive) {
-                val s = MemoryMetrics.sampleSelf()
-                if (s.totalPssKb > peakMem.totalPssKb) peakMem = s
-                delay(50)
-            }
-        }
-
-        val times = ArrayList<Double>(benchPages.size)
-        val jaCers = ArrayList<Double>()
-        val latnCers = ArrayList<Double>()
-
-        try {
-            for ((i, page) in benchPages.withIndex()) {
-                val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
-                val t0 = System.nanoTime()
-                val lines = try {
-                    lode.recognize(bmp)
-                } finally {
-                    bmp.recycle()
-                }
-                val elapsedMs = (System.nanoTime() - t0) / 1e6
-                times.add(elapsedMs)
-
-                val s = MemoryMetrics.sampleSelf()
-                if (i == 0) pssAfterFirst = s
-                if (s.totalPssKb > peakMem.totalPssKb) peakMem = s
-
-                if (page.groundTruth.isNotEmpty()) {
-                    val hyp = lines.joinToString("")
-                    val c = CerUtils.cer(page.groundTruth, hyp)
-                    if (page.category == "ja") jaCers.add(c)
-                    else if (page.category == "latn") latnCers.add(c)
-                }
-                onProgress("LODE: page ${i + 1}/${benchPages.size} (${"%.0f".format(Locale.US, elapsedMs)} ms)")
-            }
-        } finally {
-            samplerJob.cancel()
-        }
-
-        lode.destroyAndPurge()
-        System.gc()
-        delay(200)
-        val pssAfterDestroy = MemoryMetrics.sampleSelf()
-
-        val sorted = times.sorted()
-        val median = if (sorted.size % 2 == 1) sorted[sorted.size / 2]
-        else (sorted[sorted.size / 2 - 1] + sorted[sorted.size / 2]) / 2.0
-
-        val res = LodeBenchResult(
-            pageCount = benchPages.size,
-            coldInitMs = coldInitMs,
-            firstPageMs = times.first(),
-            medianPageMs = median,
-            pssBefore = pssBefore,
-            pssAfterInit = pssAfterInit,
-            pssAfterFirst = pssAfterFirst,
-            pssPeak = peakMem,
-            pssAfterDestroyPurge = pssAfterDestroy,
-            jaCerPct = if (jaCers.isNotEmpty()) jaCers.average() * 100.0 else Double.NaN,
-            latnCerPct = if (latnCers.isNotEmpty()) latnCers.average() * 100.0 else Double.NaN,
-            screenAiJaCerPct = saJaCer,
-            screenAiLatnCerPct = saLatnCer,
-            error = null,
-        )
-
-        return buildString {
-            appendLine("## LODE vs ScreenAI Comparison (Android)")
-            appendLine("- **Device:** ${device.formatLine()}")
-            appendLine("- **Pages:** ${res.pageCount} generated JA+Latn pages")
-            appendLine()
-            appendLine("| Engine | Init (ms) | 1st Page (ms) | Median (ms) | Start PSS | Init PSS | 1st PSS | Peak PSS (NatHeap) | After Destroy+Purge | JA CER | Latn CER |")
-            appendLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-            appendLine(
-                String.format(
-                    Locale.US,
-                    "| LODE | %.0f | %.0f | %.0f | %.1f MB | %.1f MB | %.1f MB | %.1f MB (%.1f) | %.1f MB | %.2f%% | %.2f%% |",
-                    res.coldInitMs,
-                    res.firstPageMs,
-                    res.medianPageMs,
-                    res.pssBefore.pssMb(),
-                    res.pssAfterInit.pssMb(),
-                    res.pssAfterFirst.pssMb(),
-                    res.pssPeak.pssMb(),
-                    res.pssPeak.nativeHeapMb(),
-                    res.pssAfterDestroyPurge.pssMb(),
-                    res.jaCerPct,
-                    res.latnCerPct,
-                )
-            )
-            if (saInitMs != null && saMedianMs != null && saPeakPssMb != null) {
-                appendLine(
-                    String.format(
-                        Locale.US,
-                        "| ScreenAI (2t/2p shared) | %.0f | - | %.0f | - | - | - | %.1f MB | - | %.2f%% | %.2f%% |",
-                        saInitMs,
-                        saMedianMs,
-                        saPeakPssMb,
-                        saJaCer ?: Double.NaN,
-                        saLatnCer ?: Double.NaN,
-                    )
-                )
-            }
-        }
+    private fun medianOf(values: List<Double>): Double {
+        if (values.isEmpty()) return 0.0
+        val s = values.sorted()
+        return if (s.size % 2 == 1) s[s.size / 2] else (s[s.size / 2 - 1] + s[s.size / 2]) / 2.0
     }
 
-    private fun formatScreenAiReport(
+    private fun formatFullReport(
         device: DeviceSummary,
         libVer: String,
-        modelManifest: ModelManifest,
+        manifest: ModelManifest,
+        installed: Set<String>,
         appStartMem: MemSample,
-        totalPages: Int,
-        results: List<ConfigResult>,
+        correctnessTotal: Int,
+        macMatches: Int,
+        linuxMatches: Int,
+        latinResults: List<ConfigResult>,
+        jaResults: List<ConfigResult>,
+        allowlistCompare: AllowlistCompareResult,
+        saRow: EngineCompareRow,
+        mlKitRow: EngineCompareRow,
+        lodeRow: EngineCompareRow?,
         isolation: IsolationResult,
     ): String = buildString {
-        appendLine("## ScreenAI Android Bench Report (Stage 5F)")
+        appendLine("## ScreenAI × ML Kit × LODE Android Bench Report (Stage 5F)")
         appendLine("- **Device:** ${device.formatLine()}")
-        appendLine("- **Library version:** `$libVer` (`arm64-v8a`, Base+Jpan ${modelManifest.files.size} files / ${"%.2f".format(Locale.US, modelManifest.totalBytes / 1048576.0)} MiB)")
-        appendLine("- **CIPD pin:** `${modelManifest.cipdPackage}` @ `${modelManifest.cipdVersion}` (`${modelManifest.cipdInstance}`)")
+        appendLine("- **ScreenAI lib:** `$libVer` (`arm64-v8a`), CIPD `${manifest.cipdPackage}` @ `${manifest.cipdVersion}` (`${manifest.cipdInstance}`)")
+        appendLine("- **Installed packs:** `base` (${"%.2f".format(Locale.US, manifest.base.totalBytes / 1048576.0)} MiB) + ${installed.sorted().joinToString(",").ifEmpty { "none" }} (all-scripts total: ${"%.2f".format(Locale.US, manifest.allUniqueTotalBytes / 1048576.0)} MiB)")
         appendLine("- **App start memory:** ${appStartMem.formatShort()}")
+        appendLine("- **Correctness ($correctnessTotal pages):** `$macMatches/$correctnessTotal` byte-identical to `mac-arm64`, `$linuxMatches/$correctnessTotal` byte-identical to `linux-arm64`")
+        appendLine()
 
-        val full = results.firstOrNull { it.config.fullPageSet }
-        if (full != null) {
-            appendLine("- **Correctness (all $totalPages pages, 4t/4p light=off shared=on):**")
-            appendLine("  - `${full.macMatches}/$totalPages` byte-identical to `mac-arm64`")
-            appendLine("  - `${full.linuxMatches}/$totalPages` byte-identical to `linux-arm64`")
-            if (full.jaCerPct != null && full.latnCerPct != null) {
+        // Side-by-side comparison table
+        val langs = listOf("pt", "es", "fr", "de", "it", "pl", "ru", "uk", "el")
+        val engines = listOfNotNull(saRow, mlKitRow, lodeRow)
+        appendLine("### Engine Comparison (European Pages: PT/ES/FR/DE/IT/PL + RU/UK + EL)")
+        appendLine("| Engine | Init ms | 1st ms | Median ms | Start PSS | Init PSS | 1st PSS | Peak PSS (NatHeap) | After Unload+Purge |")
+        appendLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for (e in engines) {
+            appendLine(
+                String.format(
+                    Locale.US,
+                    "| %s | %.0f | %.0f | %.0f | %.1f MB | %.1f MB | %.1f MB | %.1f MB (%.1f) | %.1f MB |",
+                    e.engineName, e.initMs, e.firstPageMs, e.medianPageMs,
+                    e.pssStart.pssMb(), e.pssAfterInit.pssMb(), e.pssAfterFirst.pssMb(),
+                    e.pssPeak.pssMb(), e.pssPeak.nativeHeapMb(), e.pssAfterUnload.pssMb(),
+                )
+            )
+        }
+        appendLine()
+        appendLine("### CER (%) per Language (lower is better)")
+        appendLine("| Engine | " + langs.joinToString(" | ") { it.uppercase(Locale.US) } + " |")
+        appendLine("| --- | " + langs.joinToString(" | ") { "---:" } + " |")
+        for (e in engines) {
+            val cells = langs.map { l ->
+                val v = e.perLangCerPct[l]
+                if (v == null || v.isNaN()) "-" else String.format(Locale.US, "%.2f%%", v)
+            }
+            appendLine("| ${e.engineName} | " + cells.joinToString(" | ") + " |")
+        }
+        appendLine()
+
+        // Download != Load allowlist comparison
+        appendLine("### Download != Load (`SCREENAI_ENABLED_SCRIPTS`, ${allowlistCompare.installedCount} secondary packs on disk)")
+        appendLine(
+            String.format(
+                Locale.US,
+                "- **All downloaded enabled:** Peak PSS **%.1f MB**, mean CER **%.2f%%**",
+                allowlistCompare.allEnabledPeakPssMb, allowlistCompare.allEnabledMeanCerPct,
+            )
+        )
+        appendLine(
+            String.format(
+                Locale.US,
+                "- **Only page script enabled:** Peak PSS **%.1f MB**, mean CER **%.2f%%**",
+                allowlistCompare.scopedPeakPssMb, allowlistCompare.scopedMeanCerPct,
+            )
+        )
+        appendLine()
+
+        // ScreenAI Latin matrix (threads/pool + REC_BATCH)
+        appendLine("### ScreenAI Latin Matrix (6 EU Latin pages, PSS MB / NatHeap MB)")
+        appendLine("| Config | Init ms | 1st ms | Median ms | Start | Init | 1st | Peak (NatHeap) | After Uninit+Purge (rc) | Re-init+1p (ms) |")
+        appendLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for (r in latinResults) {
+            appendLine(
+                String.format(
+                    Locale.US,
+                    "| %s | %.0f | %.0f | %.0f | %.1f | %.1f | %.1f | %.1f (%.1f) | %.1f (rc=%d) | %.1f (%.0f+%.0f) |",
+                    r.config.label, r.coldInitMs, r.firstPageMs, r.medianPageMs,
+                    r.pssStart.pssMb(), r.pssAfterInit.pssMb(), r.pssAfterFirst.pssMb(),
+                    r.pssPeak.pssMb(), r.pssPeak.nativeHeapMb(),
+                    r.pssAfterPurge.pssMb(), r.purgeRc,
+                    r.pssAfterReinitPage.pssMb(), r.reinitMs, r.reinitPageMs,
+                )
+            )
+        }
+
+        if (jaResults.isNotEmpty()) {
+            appendLine()
+            appendLine("### Optional Japanese Matrix (light=off vs light=on)")
+            appendLine("| Config | Init ms | Median ms | Peak PSS (NatHeap) | After Uninit+Purge | JA CER |")
+            appendLine("| --- | ---: | ---: | ---: | ---: | ---: |")
+            for (r in jaResults) {
                 appendLine(
                     String.format(
                         Locale.US,
-                        "  - CER vs ground truth: JA **%.2f%%**, Latn **%.2f%%**",
-                        full.jaCerPct,
-                        full.latnCerPct,
+                        "| %s | %.0f | %.0f | %.1f MB (%.1f) | %.1f MB | %.2f%% |",
+                        r.config.label, r.coldInitMs, r.medianPageMs,
+                        r.pssPeak.pssMb(), r.pssPeak.nativeHeapMb(),
+                        r.pssAfterPurge.pssMb(), r.perLangCerPct["ja"] ?: Double.NaN,
                     )
                 )
             }
         }
-        appendLine()
-        appendLine("### Config Matrix (PSS MB / Native Heap MB)")
-        appendLine("| Config | Pages | Init ms | 1st ms | Median ms | Start | After Init | After 1st | Peak (NatHeap) | After Uninit+Purge (rc) | Re-init+1p (ms) |")
-        appendLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-        for (r in results) {
-            appendLine(
-                String.format(
-                    Locale.US,
-                    "| %s | %d | %.0f | %.0f | %.0f | %.1f | %.1f | %.1f | %.1f (%.1f) | %.1f (rc=%d) | %.1f (%.0f+%.0f) |",
-                    r.config.label,
-                    r.pageCount,
-                    r.coldInitMs,
-                    r.firstPageMs,
-                    r.medianPageMs,
-                    r.pssStart.pssMb(),
-                    r.pssAfterInit.pssMb(),
-                    r.pssAfterFirst.pssMb(),
-                    r.pssPeak.pssMb(),
-                    r.pssPeak.nativeHeapMb(),
-                    r.pssAfterPurge.pssMb(),
-                    r.purgeRc,
-                    r.pssAfterReinitPage.pssMb(),
-                    r.reinitMs,
-                    r.reinitPageMs,
-                )
-            )
-        }
+
         appendLine()
         appendLine("### Process Isolation (`android:process=\":ocr\"`)")
         if (isolation.error != null) {
@@ -633,20 +881,15 @@ object BenchRunner {
                 String.format(
                     Locale.US,
                     "- Main process PSS: before **%.1f MB** -> during **%.1f MB** -> after kill **%.1f MB**",
-                    isolation.mainBefore.pssMb(),
-                    isolation.mainDuring.pssMb(),
-                    isolation.mainAfter.pssMb(),
+                    isolation.mainBefore.pssMb(), isolation.mainDuring.pssMb(), isolation.mainAfter.pssMb(),
                 )
             )
             appendLine(
                 String.format(
                     Locale.US,
-                    "- Child `:ocr` process: PSS **%.1f MB** (natHeap %.1f MB), init %.0f ms, 1 page %.0f ms, mac-arm64 hash match=%s",
-                    isolation.childPssKb / 1024.0,
-                    isolation.childNativeHeapKb / 1024.0,
-                    isolation.childInitMs,
-                    isolation.childOcrMs,
-                    isolation.childMatchedMac,
+                    "- Child `:ocr`: PSS **%.1f MB** (natHeap %.1f MB), init %.0f ms, 1 page %.0f ms, mac-arm64 match=%s",
+                    isolation.childPssKb / 1024.0, isolation.childNativeHeapKb / 1024.0,
+                    isolation.childInitMs, isolation.childOcrMs, isolation.childMatchedMac,
                 )
             )
         }

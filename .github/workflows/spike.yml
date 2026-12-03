@@ -822,3 +822,151 @@ jobs:
             android-exports-nm.txt
             android-needed.txt
             android-report.md
+
+  # ---------------------------------------------------------------------------
+  # Phase 2: Build, audit (no CIPD/ScreenAI or LODE files), and upload bench APK
+  # ---------------------------------------------------------------------------
+  build-bench-apk:
+    name: "Phase 2: Android Bench APK (arm64-v8a)"
+    runs-on: ubuntu-latest
+    needs: [android-arm64, gen-pages, mac-arm64-gate, arm64-gate-and-bench]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Download open-source .so, synthetic OFL pages, and derived SHA-256 JSONs
+        run: |
+          mkdir -p /tmp/apk_inputs/so /tmp/apk_inputs/pages /tmp/apk_inputs/mac /tmp/apk_inputs/linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-arm64-libchromescreenai
+          path: /tmp/apk_inputs/so
+      - uses: actions/download-artifact@v4
+        with:
+          name: spike-pages
+          path: /tmp/apk_inputs/pages
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-arm64-gate-report
+          path: /tmp/apk_inputs/mac
+      - uses: actions/download-artifact@v4
+        with:
+          name: arm64-spike-results
+          path: /tmp/apk_inputs/linux
+
+      - name: Stage native .so and derived-metadata/OFL assets into bench/android/app
+        run: |
+          mkdir -p bench/android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p bench/android/app/src/main/assets/bench_pages
+
+          cp /tmp/apk_inputs/so/android-arm64-v8a-libchromescreenai.so \
+             bench/android/app/src/main/jniLibs/arm64-v8a/libchromescreenai.so
+          cp /tmp/apk_inputs/linux/model_hashes.json \
+             bench/android/app/src/main/assets/model_hashes.json
+
+          python3 -I tools/gen_apk_manifest.py merge-pages \
+            --pages-manifest /tmp/apk_inputs/pages/manifest.json \
+            --mac-hashes /tmp/apk_inputs/mac/mac-page-hashes.json \
+            --linux-hashes /tmp/apk_inputs/linux/linux-page-hashes.json \
+            --out bench/android/app/src/main/assets/bench_pages/pages_manifest.json
+
+          python3 - <<'PY'
+          import json, shutil
+          from pathlib import Path
+          merged = json.loads(Path("bench/android/app/src/main/assets/bench_pages/pages_manifest.json").read_text())
+          src_dir = Path("/tmp/apk_inputs/pages")
+          dst_dir = Path("bench/android/app/src/main/assets/bench_pages")
+          for p in merged["pages"]:
+              shutil.copy2(src_dir / p["file"], dst_dir / p["file"])
+          print(f"Staged {len(merged['pages'])} synthetic OFL PNG pages into APK assets.")
+          PY
+
+      - name: Build debug APK (arm64-v8a)
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+        run: |
+          cd bench/android
+          gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Audit APK zip entries (block all CIPD/ScreenAI & LODE files; allow official ML Kit AAR)
+        run: |
+          APK="bench/android/app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK"
+          APK_BYTES=$(stat -c%s "$APK")
+          echo "APK size: $APK_BYTES bytes ($(awk "BEGIN{printf \"%.2f\", $APK_BYTES/1048576}") MiB)"
+
+          python3 - "$APK" <<'PY'
+          import json, sys, zipfile
+          from pathlib import Path
+
+          apk_path = Path(sys.argv[1])
+          manifest = json.loads(Path("bench/android/app/src/main/assets/model_hashes.json").read_text())
+
+          forbidden_cipd_basenames = set()
+          for f in manifest["base"]["files"]:
+              forbidden_cipd_basenames.add(Path(f["rel_path"]).name)
+          for pack in manifest["scripts"].values():
+              for f in pack["files"]:
+                  forbidden_cipd_basenames.add(Path(f["rel_path"]).name)
+
+          violations = []
+          mlkit_assets = []
+          native_libs = []
+          with zipfile.ZipFile(apk_path, "r") as zf:
+              entries = zf.namelist()
+              for name in entries:
+                  low = name.lower()
+                  base = Path(name).name
+                  if name.startswith("lib/"):
+                      native_libs.append(name)
+                  if low.startswith("assets/mlkit"):
+                      mlkit_assets.append(name)
+                      continue  # Official ML Kit Maven AAR assets are explicitly allowed
+
+                  # Block any CIPD/ScreenAI filename from model_hashes.json
+                  if base in forbidden_cipd_basenames:
+                      violations.append(f"CIPD model filename: {name}")
+                  # Block CIPD/ScreenAI directory/prefix markers
+                  for marker in ("resources/gocr", "resources/aksara", "gocr/", "aksara/", "gocr_", "aksara_", "hanijpan", "jpan_lm", "tflite_langid", "cluster_sort"):
+                      if marker in low:
+                          violations.append(f"CIPD marker ({marker}): {name}")
+                  # Block LODE binaries/assets (allow our own open-source liblens_asset_init.so)
+                  if ("liblens" in low and base != "liblens_asset_init.so") or "lots_multiscript" in low or "third_party/lens" in low:
+                      violations.append(f"LODE proprietary file: {name}")
+                  # Block any non-ML-Kit model/config extensions
+                  if low.endswith((".tflite", ".binarypb", ".pb", ".fst", ".syms")):
+                      violations.append(f"Disallowed model/config extension: {name}")
+
+          print(f"Total APK entries: {len(entries)}")
+          print(f"Native libs ({len(native_libs)}): {sorted(native_libs)}")
+          print(f"Official ML Kit AAR assets allowed ({len(mlkit_assets)})")
+          if violations:
+              print("FAIL: Forbidden files found in APK:")
+              for v in violations:
+                  print("  -", v)
+              sys.exit(1)
+          print("PASS: Zero CIPD/ScreenAI models and zero LODE files in APK.")
+          PY
+
+          {
+            echo "## Phase 2 — Android Bench APK (\`arm64-v8a\`)"
+            echo ""
+            echo "- **APK size:** **$APK_BYTES bytes ($(awk "BEGIN{printf \"%.2f\", $APK_BYTES/1048576}") MiB)**"
+            echo "- **APK zip audit:** **PASS** (0 CIPD/ScreenAI files, 0 LODE files; official ML Kit Maven AAR assets allowed)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload debug bench APK (14-day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenai-bench-apk
+          retention-days: 14
+          path: bench/android/app/build/outputs/apk/debug/app-debug.apk

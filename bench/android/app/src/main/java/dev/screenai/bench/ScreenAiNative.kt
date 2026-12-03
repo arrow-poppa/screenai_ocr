@@ -49,11 +49,15 @@ object ScreenAiNative {
         poolSize: Int,
         sharedModel: Boolean,
         sharedWeightsCache: Boolean,
+        recBatch: Int = 8,
+        enabledScripts: String? = null,
     ) {
         nativeSetEnv("SCREENAI_NUM_THREADS", numThreads.toString())
         nativeSetEnv("SCREENAI_POOL_SIZE", poolSize.toString())
         nativeSetEnv("SCREENAI_SHARED_MODEL", if (sharedModel) "1" else "0")
         nativeSetEnv("SCREENAI_SHARED_WEIGHTS_CACHE", if (sharedWeightsCache) "1" else "0")
+        nativeSetEnv("SCREENAI_REC_BATCH", recBatch.toString())
+        nativeSetEnv("SCREENAI_ENABLED_SCRIPTS", enabledScripts)
     }
 
     fun bitmapToRgbaBytes(bitmap: Bitmap): ByteArray {

@@ -501,8 +501,9 @@ def cmd_rec_batch_exp(args):
             })
             cmd = [
                 str(Path(args.spike_bench).resolve()),
-                "--model-dir", str(args.model_dir),
-                "--runs", "6",
+                str(args.model_dir),
+                "0",
+                "6",
                 *latn_imgs,
             ]
             proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
@@ -514,10 +515,10 @@ def cmd_rec_batch_exp(args):
                     if len(parts) >= 4:
                         und_invoke_rss_kb = max(und_invoke_rss_kb, int(parts[3]))
             init_ms = bench_json["cold_init_ms"]
-            med_ms = bench_json["median_ms"]
-            after_init_mb = bench_json["rss"]["after_init"]["vm_rss_kb"] / 1024.0
-            und_mb = (und_invoke_rss_kb / 1024.0) if und_invoke_rss_kb > 0 else bench_json["rss"]["after_first_page"]["vm_rss_kb"] / 1024.0
-            peak_mb = bench_json["rss"]["steady_state"]["vm_hwm_kb"] / 1024.0
+            med_ms = bench_json["median_page_ms"]
+            after_init_mb = bench_json["mem"]["after_init"]["vm_rss_kb"] / 1024.0
+            und_mb = (und_invoke_rss_kb / 1024.0) if und_invoke_rss_kb > 0 else bench_json["mem"]["after_first_page"]["vm_rss_kb"] / 1024.0
+            peak_mb = bench_json["mem"]["steady_state"]["vm_hwm_kb"] / 1024.0
             entry = {
                 "batch": b,
                 "cold_init_ms": init_ms,

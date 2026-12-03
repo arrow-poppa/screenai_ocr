@@ -8,8 +8,11 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
+import android.view.Gravity
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -28,15 +31,18 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var tvDevice: TextView
     private lateinit var tvStatus: TextView
+    private lateinit var llScripts: LinearLayout
     private lateinit var etResults: EditText
-    private lateinit var btnDownload: Button
-    private lateinit var btnDelete: Button
+    private lateinit var btnDownloadSelected: Button
+    private lateinit var btnDownloadAll: Button
+    private lateinit var btnDeleteAll: Button
     private lateinit var btnRunAll: Button
     private lateinit var btnCopy: Button
     private lateinit var btnImportLode: Button
-    private lateinit var btnCompareLode: Button
     private lateinit var btnGalleryCompare: Button
 
+    private val scriptCheckboxes = LinkedHashMap<String, CheckBox>()
+    private var manifest: ModelManifest? = null
     private var busy = false
 
     private val pickLodeZip = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -53,26 +59,36 @@ class MainActivity : AppCompatActivity() {
 
         tvDevice = findViewById(R.id.tvDevice)
         tvStatus = findViewById(R.id.tvStatus)
+        llScripts = findViewById(R.id.llScripts)
         etResults = findViewById(R.id.etResults)
-        btnDownload = findViewById(R.id.btnDownload)
-        btnDelete = findViewById(R.id.btnDelete)
+        btnDownloadSelected = findViewById(R.id.btnDownloadSelected)
+        btnDownloadAll = findViewById(R.id.btnDownloadAll)
+        btnDeleteAll = findViewById(R.id.btnDeleteAll)
         btnRunAll = findViewById(R.id.btnRunAll)
         btnCopy = findViewById(R.id.btnCopy)
         btnImportLode = findViewById(R.id.btnImportLode)
-        btnCompareLode = findViewById(R.id.btnCompareLode)
         btnGalleryCompare = findViewById(R.id.btnGalleryCompare)
 
         tvDevice.text = MemoryMetrics.deviceSummary(this).formatLine()
+        manifest = try { CipdRangeDownloader.loadManifest(this) } catch (_: Exception) { null }
+        buildScriptCheckboxes()
         refreshStatus()
 
-        btnDownload.setOnClickListener { downloadModels() }
-        btnDelete.setOnClickListener { deleteModels() }
+        btnDownloadSelected.setOnClickListener {
+            val selected = scriptCheckboxes.filterValues { it.isChecked }.keys
+            downloadPacks(selected)
+        }
+        btnDownloadAll.setOnClickListener {
+            val all = manifest?.scripts?.keys ?: emptySet()
+            scriptCheckboxes.values.forEach { it.isChecked = true }
+            downloadPacks(all)
+        }
+        btnDeleteAll.setOnClickListener { deleteAllModels() }
         btnRunAll.setOnClickListener { runAllBenchmarks() }
         btnCopy.setOnClickListener { copyResults() }
         btnImportLode.setOnClickListener {
             pickLodeZip.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
         }
-        btnCompareLode.setOnClickListener { runLodeBench() }
         btnGalleryCompare.setOnClickListener {
             pickGalleryImage.launch(arrayOf("image/*"))
         }
@@ -83,36 +99,85 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun buildScriptCheckboxes() {
+        llScripts.removeAllViews()
+        scriptCheckboxes.clear()
+        val m = manifest ?: return
+
+        val baseRow = TextView(this).apply {
+            val mb = m.base.totalBytes / 1048576.0
+            val state = if (CipdRangeDownloader.isBasePresent(this@MainActivity)) "OK" else "missing"
+            text = String.format(Locale.US, "[x] Base / Latin (required) — %.2f MiB [%s]", mb, state)
+            textSize = 11f
+            setPadding(4, 2, 4, 2)
+        }
+        llScripts.addView(baseRow)
+
+        val defaultChecked = setOf("Cyrl", "Grek")
+        val installed = CipdRangeDownloader.installedScripts(this)
+
+        for ((key, pack) in m.scripts) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val mb = pack.totalBytes / 1048576.0
+            val isInst = key in installed
+            val cb = CheckBox(this).apply {
+                text = String.format(Locale.US, "%s (%.2f MiB)%s", key, mb, if (isInst) " [OK]" else "")
+                textSize = 11f
+                isChecked = key in defaultChecked || isInst
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val delBtn = Button(this).apply {
+                text = "Del"
+                textSize = 10f
+                isEnabled = isInst
+                setPadding(8, 0, 8, 0)
+                setOnClickListener { deleteSingleScript(key) }
+            }
+            row.addView(cb)
+            row.addView(delBtn)
+            llScripts.addView(row)
+            scriptCheckboxes[key] = cb
+        }
+
+        val allMb = m.allUniqueTotalBytes / 1048576.0
+        btnDownloadAll.text = String.format(Locale.US, "All (%.1f MiB)", allMb)
+    }
+
     private fun setBusy(isBusy: Boolean, status: String? = null) {
         busy = isBusy
-        btnDownload.isEnabled = !isBusy
-        btnDelete.isEnabled = !isBusy
+        btnDownloadSelected.isEnabled = !isBusy
+        btnDownloadAll.isEnabled = !isBusy
+        btnDeleteAll.isEnabled = !isBusy
         btnRunAll.isEnabled = !isBusy
         btnImportLode.isEnabled = !isBusy
-        btnCompareLode.isEnabled = !isBusy
         btnGalleryCompare.isEnabled = !isBusy
         if (status != null) tvStatus.text = status
     }
 
     private fun refreshStatus() {
-        val saReady = CipdRangeDownloader.areModelsPresent(this)
+        val baseOk = CipdRangeDownloader.isBasePresent(this)
+        val installed = CipdRangeDownloader.installedScripts(this)
         val lodeReady = LodeBenchEngine(this).isInstalled()
-        tvStatus.text = "ScreenAI models: ${if (saReady) "READY" else "not downloaded"} | LODE models: ${if (lodeReady) "READY" else "not imported"}"
+        tvStatus.text = "ScreenAI: base=${if (baseOk) "OK" else "missing"}, packs=${installed.size} | LODE: ${if (lodeReady) "OK" else "not imported"}"
     }
 
-    private fun downloadModels() {
+    private fun downloadPacks(scriptKeys: Collection<String>) {
         if (busy) return
-        setBusy(true, "Downloading ScreenAI Base+Jpan models via CIPD Range...")
+        setBusy(true, "Downloading Base + ${scriptKeys.size} script packs via CIPD Range...")
         uiScope.launch {
             try {
                 val summary = withContext(Dispatchers.IO) {
-                    CipdRangeDownloader.downloadBaseAndJpan(this@MainActivity) { msg ->
+                    CipdRangeDownloader.downloadPacks(this@MainActivity, scriptKeys) { msg ->
                         runOnUiThread { tvStatus.text = msg }
                     }
                 }
+                buildScriptCheckboxes()
                 val msg = String.format(
                     Locale.US,
-                    "Downloaded & SHA-256 verified %d files (%.2f MiB fetched / %.2f MiB unpacked) in %d ms.",
+                    "Verified %d files (%.2f MiB fetched / %.2f MiB total) in %d ms.",
                     summary.fileCount,
                     summary.compressedBytesFetched / 1048576.0,
                     summary.uncompressedBytesVerified / 1048576.0,
@@ -125,32 +190,43 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun deleteModels() {
+    private fun deleteSingleScript(scriptKey: String) {
         if (busy) return
         ScreenAiNative.nativeUninit()
         ScreenAiNative.nativeMalloptPurge()
-        CipdRangeDownloader.deleteModels(this)
-        LodeBenchEngine(this).deleteModels()
+        val deleted = CipdRangeDownloader.deleteScripts(this, setOf(scriptKey))
+        buildScriptCheckboxes()
         refreshStatus()
-        Toast.makeText(this, "Deleted local models", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Deleted $scriptKey ($deleted files)", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun deleteAllModels() {
+        if (busy) return
+        ScreenAiNative.nativeUninit()
+        ScreenAiNative.nativeMalloptPurge()
+        CipdRangeDownloader.deleteAllModels(this)
+        LodeBenchEngine(this).deleteModels()
+        buildScriptCheckboxes()
+        refreshStatus()
+        Toast.makeText(this, "Deleted all local models", Toast.LENGTH_SHORT).show()
     }
 
     private fun runAllBenchmarks() {
         if (busy) return
-        if (!CipdRangeDownloader.areModelsPresent(this)) {
+        if (!CipdRangeDownloader.isBasePresent(this)) {
             Toast.makeText(this, "Download ScreenAI models first", Toast.LENGTH_SHORT).show()
             return
         }
-        setBusy(true, "Starting ScreenAI benchmark suite...")
+        setBusy(true, "Running ScreenAI × ML Kit × LODE benchmark suite...")
         uiScope.launch {
             try {
                 val report = withContext(Dispatchers.IO) {
-                    BenchRunner.runAllScreenAi(this@MainActivity) { msg ->
+                    BenchRunner.runAll(this@MainActivity) { msg ->
                         runOnUiThread { tvStatus.text = msg }
                     }
                 }
                 etResults.setText(report)
-                setBusy(false, "Benchmark complete. Tap 'Copy results' to copy Markdown.")
+                setBusy(false, "Done! Tap 'Copy results' to copy the Markdown report.")
             } catch (t: Throwable) {
                 etResults.setText("Benchmark failed:\n${t.stackTraceToString()}")
                 setBusy(false, "Benchmark error: ${t.message}")
@@ -167,6 +243,7 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread { tvStatus.text = msg }
                 }
             }
+            refreshStatus()
             if (res.isSuccess) {
                 setBusy(false, "LODE models imported (${res.getOrNull()} files).")
             } else {
@@ -175,33 +252,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun runLodeBench() {
-        if (busy) return
-        if (!LodeBenchEngine(this).isInstalled()) {
-            Toast.makeText(this, "Select LODE models.zip first", Toast.LENGTH_SHORT).show()
-            return
-        }
-        setBusy(true, "Running LODE comparison benchmark...")
-        uiScope.launch {
-            try {
-                val report = withContext(Dispatchers.IO) {
-                    BenchRunner.runLodeComparison(this@MainActivity) { msg ->
-                        runOnUiThread { tvStatus.text = msg }
-                    }
-                }
-                val existing = etResults.text.toString()
-                etResults.setText(if (existing.isBlank()) report else "$existing\n\n$report")
-                setBusy(false, "LODE comparison complete.")
-            } catch (t: Throwable) {
-                etResults.setText("LODE comparison failed:\n${t.stackTraceToString()}")
-                setBusy(false, "LODE error: ${t.message}")
-            }
-        }
-    }
-
     private fun runGallerySideBySide(uri: Uri) {
         if (busy) return
-        setBusy(true, "Running side-by-side OCR on gallery image...")
+        setBusy(true, "Running side-by-side OCR (ScreenAI × ML Kit × LODE)...")
         uiScope.launch {
             try {
                 val report = withContext(Dispatchers.IO) {
@@ -215,10 +268,10 @@ class MainActivity : AppCompatActivity() {
                     } ?: throw IllegalStateException("Could not decode selected image")
 
                     try {
-                        val saLines = if (CipdRangeDownloader.areModelsPresent(this@MainActivity) &&
+                        val saText = if (CipdRangeDownloader.isBasePresent(this@MainActivity) &&
                             ScreenAiNative.ensureLoaded(this@MainActivity)
                         ) {
-                            ScreenAiNative.configureEnv(2, 2, sharedModel = true, sharedWeightsCache = true)
+                            ScreenAiNative.configureEnv(2, 2, sharedModel = true, sharedWeightsCache = true, recBatch = 4, enabledScripts = null)
                             ScreenAiNative.nativeInit(CipdRangeDownloader.modelsDir(this@MainActivity).absolutePath)
                             ScreenAiNative.nativeSetLightMode(false)
                             val rgba = ScreenAiNative.bitmapToRgbaBytes(bmp)
@@ -228,34 +281,45 @@ class MainActivity : AppCompatActivity() {
                             ScreenAiNative.nativeUninit()
                             ScreenAiNative.nativeMalloptPurge()
                             val lines = if (pb != null) ScreenAiNative.decodeVisualAnnotationLines(pb) else emptyList()
-                            "ScreenAI (${"%.0f".format(Locale.US, ms)} ms, ${lines.size} lines):\n" + lines.joinToString("\n")
+                            "### ScreenAI (${"%.0f".format(Locale.US, ms)} ms, ${lines.size} lines)\n" + lines.joinToString("\n")
                         } else {
-                            "ScreenAI: models not downloaded"
+                            "### ScreenAI\n(models not downloaded)"
+                        }
+
+                        val mlText = try {
+                            val ml = MlKitBenchEngine()
+                            ml.init()
+                            val t0 = System.nanoTime()
+                            val lines = ml.recognize(bmp)
+                            val ms = (System.nanoTime() - t0) / 1e6
+                            ml.closeAndPurge()
+                            "### ML Kit Latin (${"%.0f".format(Locale.US, ms)} ms, ${lines.size} lines)\n" + lines.joinToString("\n")
+                        } catch (t: Throwable) {
+                            "### ML Kit Latin\nError: ${t.message}"
                         }
 
                         val lode = LodeBenchEngine(this@MainActivity)
-                        val lodeLines = if (lode.isInstalled()) {
-                            val ok = lode.init()
-                            if (ok) {
+                        val lodeText = if (lode.isInstalled()) {
+                            if (lode.init()) {
                                 val t0 = System.nanoTime()
                                 val lines = lode.recognize(bmp)
                                 val ms = (System.nanoTime() - t0) / 1e6
                                 lode.destroyAndPurge()
-                                "LODE (${"%.0f".format(Locale.US, ms)} ms, ${lines.size} lines):\n" + lines.joinToString("\n")
+                                "### LODE (${"%.0f".format(Locale.US, ms)} ms, ${lines.size} lines)\n" + lines.joinToString("\n")
                             } else {
-                                "LODE: init failed"
+                                "### LODE\n(init failed)"
                             }
                         } else {
-                            "LODE: models not imported"
+                            "### LODE\n(not imported)"
                         }
 
-                        "## Gallery Side-by-Side (${bmp.width}x${bmp.height})\n\n$saLines\n\n---\n\n$lodeLines"
+                        "## Gallery Side-by-Side (${bmp.width}x${bmp.height})\n\n$saText\n\n---\n\n$mlText\n\n---\n\n$lodeText"
                     } finally {
                         bmp.recycle()
                     }
                 }
                 etResults.setText(report)
-                setBusy(false, "Gallery comparison complete.")
+                setBusy(false, "Gallery side-by-side complete.")
             } catch (t: Throwable) {
                 etResults.setText("Gallery comparison failed:\n${t.stackTraceToString()}")
                 setBusy(false, "Gallery error: ${t.message}")

@@ -15,19 +15,26 @@ import java.util.zip.CRC32
 import java.util.zip.Inflater
 
 data class ModelFileSpec(
-    val set: String,
     val zipPath: String,
     val relPath: String,
     val size: Long,
     val sha256: String,
 )
 
+data class ScriptPackSpec(
+    val key: String,
+    val totalBytes: Long,
+    val files: List<ModelFileSpec>,
+)
+
 data class ModelManifest(
     val cipdPackage: String,
     val cipdVersion: String,
     val cipdInstance: String,
-    val totalBytes: Long,
-    val files: List<ModelFileSpec>,
+    val base: ScriptPackSpec,
+    val scripts: Map<String, ScriptPackSpec>,
+    val allUniqueFileCount: Int,
+    val allUniqueTotalBytes: Long,
 )
 
 data class DownloadSummary(
@@ -39,9 +46,10 @@ data class DownloadSummary(
 )
 
 /**
- * Downloads ONLY the Base + Jpan ScreenAI models directly on-device from Google's CIPD
- * using pRPC ResolveVersion + GetInstanceURL and HTTP 206 Range requests on the ZIP
- * Central Directory and individual entries, verifying each file against CI-baked SHA-256 hashes.
+ * Downloads selected ScreenAI script packs (Base + any chosen scripts, or ALL scripts)
+ * directly on-device from Google's CIPD using pRPC ResolveVersion + GetInstanceURL
+ * and HTTP 206 Range requests on the ZIP Central Directory and individual entries,
+ * verifying each file against CI-baked SHA-256 hashes.
  */
 object CipdRangeDownloader {
     private const val PRPC_BASE = "https://chrome-infra-packages.appspot.com/prpc/cipd.Repository"
@@ -49,16 +57,12 @@ object CipdRangeDownloader {
 
     fun modelsDir(context: Context): File = File(context.filesDir, MODELS_DIR_NAME)
 
-    fun loadManifest(context: Context): ModelManifest {
-        val text = context.assets.open("model_hashes.json").bufferedReader().use { it.readText() }
-        val root = JSONObject(text)
-        val arr = root.getJSONArray("files")
-        val files = ArrayList<ModelFileSpec>(arr.length())
+    private fun parseFilesArray(arr: org.json.JSONArray): List<ModelFileSpec> {
+        val out = ArrayList<ModelFileSpec>(arr.length())
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
-            files.add(
+            out.add(
                 ModelFileSpec(
-                    set = o.getString("set"),
                     zipPath = o.getString("zip_path"),
                     relPath = o.getString("rel_path"),
                     size = o.getLong("size"),
@@ -66,41 +70,134 @@ object CipdRangeDownloader {
                 )
             )
         }
+        return out
+    }
+
+    fun loadManifest(context: Context): ModelManifest {
+        val text = context.assets.open("model_hashes.json").bufferedReader().use { it.readText() }
+        val root = JSONObject(text)
+        val baseObj = root.getJSONObject("base")
+        val baseSpec = ScriptPackSpec(
+            key = "base",
+            totalBytes = baseObj.getLong("total_bytes"),
+            files = parseFilesArray(baseObj.getJSONArray("files")),
+        )
+        val scriptsObj = root.getJSONObject("scripts")
+        val scripts = LinkedHashMap<String, ScriptPackSpec>()
+        val keys = ArrayList<String>()
+        val it = scriptsObj.keys()
+        while (it.hasNext()) keys.add(it.next())
+        keys.sort()
+        for (k in keys) {
+            val so = scriptsObj.getJSONObject(k)
+            scripts[k] = ScriptPackSpec(
+                key = k,
+                totalBytes = so.getLong("total_bytes"),
+                files = parseFilesArray(so.getJSONArray("files")),
+            )
+        }
         return ModelManifest(
             cipdPackage = root.getString("cipd_package"),
             cipdVersion = root.getString("cipd_version"),
             cipdInstance = root.getString("cipd_instance"),
-            totalBytes = root.getLong("total_bytes"),
-            files = files,
+            base = baseSpec,
+            scripts = scripts,
+            allUniqueFileCount = root.getInt("all_unique_file_count"),
+            allUniqueTotalBytes = root.getLong("all_unique_total_bytes"),
         )
     }
 
-    fun areModelsPresent(context: Context): Boolean {
-        val manifest = try {
-            loadManifest(context)
-        } catch (_: Exception) {
-            return false
-        }
+    fun isBasePresent(context: Context): Boolean {
+        val m = try { loadManifest(context) } catch (_: Exception) { return false }
         val root = modelsDir(context)
-        return manifest.files.all { spec ->
+        return m.base.files.all { spec ->
             val f = File(root, spec.relPath)
             f.isFile && f.length() == spec.size
         }
     }
 
-    fun deleteModels(context: Context): Boolean {
+    fun isScriptPresent(context: Context, scriptKey: String): Boolean {
+        val m = try { loadManifest(context) } catch (_: Exception) { return false }
+        val pack = m.scripts[scriptKey] ?: return false
+        val root = modelsDir(context)
+        return pack.files.all { spec ->
+            val f = File(root, spec.relPath)
+            f.isFile && f.length() == spec.size
+        }
+    }
+
+    fun installedScripts(context: Context): Set<String> {
+        val m = try { loadManifest(context) } catch (_: Exception) { return emptySet() }
+        val root = modelsDir(context)
+        return m.scripts.filterValues { pack ->
+            pack.files.all { spec ->
+                val f = File(root, spec.relPath)
+                f.isFile && f.length() == spec.size
+            }
+        }.keys
+    }
+
+    /** Deletes files for [scriptKeys] that are NOT required by base or by any remaining installed script. */
+    fun deleteScripts(context: Context, scriptKeys: Set<String>): Int {
+        val m = try { loadManifest(context) } catch (_: Exception) { return 0 }
+        val root = modelsDir(context)
+        val keepRels = HashSet<String>()
+        m.base.files.forEach { keepRels.add(it.relPath) }
+        val remaining = installedScripts(context) - scriptKeys
+        for (k in remaining) {
+            m.scripts[k]?.files?.forEach { keepRels.add(it.relPath) }
+        }
+        var deleted = 0
+        for (k in scriptKeys) {
+            val pack = m.scripts[k] ?: continue
+            for (spec in pack.files) {
+                if (spec.relPath !in keepRels) {
+                    val f = File(root, spec.relPath)
+                    if (f.isFile && f.delete()) deleted++
+                }
+            }
+        }
+        return deleted
+    }
+
+    fun deleteAllModels(context: Context): Boolean {
         val root = modelsDir(context)
         return !root.exists() || root.deleteRecursively()
     }
 
-    fun downloadBaseAndJpan(
+    /** Downloads Base (always required) + the requested [scriptKeys], deduplicating shared files. */
+    fun downloadPacks(
         context: Context,
+        scriptKeys: Collection<String>,
         onProgress: (String) -> Unit,
     ): DownloadSummary {
         val t0 = System.nanoTime()
         val manifest = loadManifest(context)
         val root = modelsDir(context)
         root.mkdirs()
+
+        val uniqueFiles = LinkedHashMap<String, ModelFileSpec>()
+        manifest.base.files.forEach { uniqueFiles[it.relPath] = it }
+        for (k in scriptKeys) {
+            manifest.scripts[k]?.files?.forEach { uniqueFiles[it.relPath] = it }
+        }
+        val toEnsure = uniqueFiles.values.toList()
+
+        // Skip network if everything requested is already present and SHA-256 verified.
+        val missing = toEnsure.filter { spec ->
+            val target = File(root, spec.relPath)
+            !(target.isFile && target.length() == spec.size && sha256File(target) == spec.sha256)
+        }
+        if (missing.isEmpty()) {
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            return DownloadSummary(
+                fileCount = toEnsure.size,
+                compressedBytesFetched = 0L,
+                uncompressedBytesVerified = toEnsure.sumOf { it.size },
+                elapsedMs = elapsedMs,
+                cipdInstance = manifest.cipdInstance,
+            )
+        }
 
         onProgress("Resolving CIPD ${manifest.cipdPackage} @ ${manifest.cipdVersion}...")
         val resolveReq = JSONObject()
@@ -116,7 +213,7 @@ object CipdRangeDownloader {
         val urlResp = prpcCall("GetInstanceURL", urlReq)
         val signedUrl = urlResp.optString("signedUrl").ifEmpty { urlResp.getString("signed_url") }
 
-        onProgress("Probing HTTP 206 Range support & reading ZIP Central Directory...")
+        onProgress("Probing HTTP 206 Range & reading ZIP Central Directory...")
         val probe = rangeGet(signedUrl, 0L, 0L)
         if (probe.status != 206) {
             throw IOException("Expected HTTP 206 from CIPD GCS, got ${probe.status}")
@@ -137,22 +234,14 @@ object CipdRangeDownloader {
         val entriesByName = parseCentralDirectory(cdResp.bytes).associateBy { it.name }
 
         var totalCompressed = 0L
-        var totalUncompressed = 0L
+        var totalUncompressed = toEnsure.filter { it !in missing }.sumOf { it.size }
 
-        manifest.files.forEachIndexed { idx, spec ->
-            val target = File(root, spec.relPath)
-            if (target.isFile && target.length() == spec.size && sha256File(target) == spec.sha256) {
-                onProgress("[${idx + 1}/${manifest.files.size}] Cached OK: ${spec.relPath}")
-                totalUncompressed += spec.size
-                return@forEachIndexed
-            }
-
+        missing.forEachIndexed { idx, spec ->
             val entry = entriesByName[spec.zipPath]
                 ?: throw IOException("ZIP entry not found in CIPD archive: ${spec.zipPath}")
 
-            onProgress("[${idx + 1}/${manifest.files.size}] Fetching ${spec.relPath} (${entry.compressedSize / 1024} KB)...")
+            onProgress("[${idx + 1}/${missing.size}] Fetching ${spec.relPath.substringAfterLast('/')} (${entry.compressedSize / 1024} KB)...")
 
-            // Fetch local file header (30 bytes) to find exact compressed data start.
             val lfhResp = rangeGet(signedUrl, entry.localHeaderOffset, entry.localHeaderOffset + 29L)
             if (lfhResp.status != 206 || lfhResp.bytes.size < 30) {
                 throw IOException("Failed to fetch local header for ${spec.zipPath}")
@@ -190,6 +279,7 @@ object CipdRangeDownloader {
                 throw IOException("SHA-256 mismatch for ${spec.relPath}: expected ${spec.sha256}, got $actualSha")
             }
 
+            val target = File(root, spec.relPath)
             target.parentFile?.mkdirs()
             val tmp = File(target.parentFile, "${target.name}.tmp")
             tmp.writeBytes(raw)
@@ -202,7 +292,7 @@ object CipdRangeDownloader {
 
         val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
         return DownloadSummary(
-            fileCount = manifest.files.size,
+            fileCount = toEnsure.size,
             compressedBytesFetched = totalCompressed,
             uncompressedBytesVerified = totalUncompressed,
             elapsedMs = elapsedMs,
@@ -286,7 +376,6 @@ object CipdRangeDownloader {
         var cdSize = buf.getInt(eocdPos + 12).toLong() and 0xFFFFFFFFL
         var cdOffset = buf.getInt(eocdPos + 16).toLong() and 0xFFFFFFFFL
 
-        // ZIP64 locator check
         if (eocdPos >= 20 && buf.getInt(eocdPos - 20) == 0x07064B50) {
             val z64Offset = buf.getLong(eocdPos - 12)
             val z64Bytes = if (z64Offset >= tailStart && z64Offset + 56L <= totalSize) {
@@ -333,7 +422,6 @@ object CipdRangeDownloader {
             val extraStart = nameStart + nameLen
             val extraEnd = extraStart + extraLen
 
-            // Parse ZIP64 extra field (0x0001) if needed.
             var ep = extraStart
             while (ep + 4 <= extraEnd) {
                 val hid = buf.getShort(ep).toInt() and 0xFFFF
