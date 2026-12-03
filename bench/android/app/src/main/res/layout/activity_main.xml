@@ -107,9 +107,18 @@
         android:orientation="horizontal">
 
         <Button
+            android:id="@+id/btnDownloadPaddle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="@string/btn_download_paddle"
+            android:textSize="11sp" />
+
+        <Button
             android:id="@+id/btnImportLode"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
             android:layout_weight="1"
             android:text="@string/btn_import_lode"
             android:textSize="11sp" />

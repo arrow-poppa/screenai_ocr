@@ -509,8 +509,38 @@ def main() -> int:
             "ground_truth": gt_text,
         })
 
-    # 1. Primary European Latin pages (PT, ES, FR, DE, IT, PL+Nordic) with rich diacritics & realistic layouts.
+    # 1. Primary European Latin pages (EN, PT, ES, FR, DE, IT, PL+Nordic) with rich diacritics & realistic layouts.
     euro_latn_files = []
+
+    p_en = out_dir / "euro_latn_en_prose.png"
+    gt_en = make_euro_prose_page(
+        p_en,
+        serif_latn,
+        "Field Notes on Offline Optical Character Recognition",
+        [
+            [
+                "On a crisp autumn morning, the quiet reading room filled with",
+                "soft window light. Spread across the oak desk were paperback",
+                "editions, dense technical manuals, and carefully dated notes.",
+            ],
+            [
+                "“Latency and memory both matter — especially on mid-range",
+                "phones,” the engineer explained. “An offline reader shouldn't",
+                "stall while flipping pages, nor hold hundreds of megabytes…”",
+            ],
+            [
+                "Benchmarking across European languages checks punctuation,",
+                "contractions, hyphenated compounds, and small footnote type",
+                "so every engine is measured under realistic reading workloads.",
+            ],
+        ],
+        caption=[
+            "Fig. 1: English prose benchmark — “testing quotes, em-dashes —, ellipses …, and 20 px captions.”",
+            "Source: Synthetic OFL Noto Serif test page for local Android OCR evaluation.",
+        ],
+    )
+    record_page(p_en, "euro_latn", "en", "Latn", "prose", gt_en)
+    euro_latn_files.append(str(p_en))
 
     p_pt = out_dir / "euro_latn_pt_prose.png"
     gt_pt = make_euro_prose_page(

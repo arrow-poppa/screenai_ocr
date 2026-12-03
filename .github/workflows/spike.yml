@@ -942,8 +942,8 @@ jobs:
                   # Block LODE binaries/assets (allow our own open-source liblens_asset_init.so)
                   if ("liblens" in low and base != "liblens_asset_init.so") or "lots_multiscript" in low or "third_party/lens" in low:
                       violations.append(f"LODE proprietary file: {name}")
-                  # Block any non-ML-Kit model/config extensions
-                  if low.endswith((".tflite", ".binarypb", ".pb", ".fst", ".syms")):
+                  # Block any non-ML-Kit model/config extensions (including Paddle .onnx/.yml)
+                  if low.endswith((".tflite", ".binarypb", ".pb", ".fst", ".syms", ".onnx", ".yml", ".yaml")):
                       violations.append(f"Disallowed model/config extension: {name}")
 
           print(f"Total APK entries: {len(entries)}")

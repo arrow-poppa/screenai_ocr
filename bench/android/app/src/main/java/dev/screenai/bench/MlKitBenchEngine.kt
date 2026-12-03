@@ -42,9 +42,13 @@ class MlKitBenchEngine {
         }
     }
 
-    fun closeAndPurge(): Int {
+    fun closeOnly() {
         recognizer?.close()
         recognizer = null
+    }
+
+    fun closeAndPurge(): Int {
+        closeOnly()
         return ScreenAiNative.nativeMalloptPurge()
     }
 }

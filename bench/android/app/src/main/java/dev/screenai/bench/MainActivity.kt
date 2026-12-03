@@ -36,6 +36,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnDownloadSelected: Button
     private lateinit var btnDownloadAll: Button
     private lateinit var btnDeleteAll: Button
+    private lateinit var btnDownloadPaddle: Button
     private lateinit var btnRunAll: Button
     private lateinit var btnCopy: Button
     private lateinit var btnImportLode: Button
@@ -64,6 +65,7 @@ class MainActivity : AppCompatActivity() {
         btnDownloadSelected = findViewById(R.id.btnDownloadSelected)
         btnDownloadAll = findViewById(R.id.btnDownloadAll)
         btnDeleteAll = findViewById(R.id.btnDeleteAll)
+        btnDownloadPaddle = findViewById(R.id.btnDownloadPaddle)
         btnRunAll = findViewById(R.id.btnRunAll)
         btnCopy = findViewById(R.id.btnCopy)
         btnImportLode = findViewById(R.id.btnImportLode)
@@ -84,6 +86,7 @@ class MainActivity : AppCompatActivity() {
             downloadPacks(all)
         }
         btnDeleteAll.setOnClickListener { deleteAllModels() }
+        btnDownloadPaddle.setOnClickListener { downloadPaddleModels() }
         btnRunAll.setOnClickListener { runAllBenchmarks() }
         btnCopy.setOnClickListener { copyResults() }
         btnImportLode.setOnClickListener {
@@ -151,6 +154,7 @@ class MainActivity : AppCompatActivity() {
         btnDownloadSelected.isEnabled = !isBusy
         btnDownloadAll.isEnabled = !isBusy
         btnDeleteAll.isEnabled = !isBusy
+        btnDownloadPaddle.isEnabled = !isBusy
         btnRunAll.isEnabled = !isBusy
         btnImportLode.isEnabled = !isBusy
         btnGalleryCompare.isEnabled = !isBusy
@@ -160,8 +164,33 @@ class MainActivity : AppCompatActivity() {
     private fun refreshStatus() {
         val baseOk = CipdRangeDownloader.isBasePresent(this)
         val installed = CipdRangeDownloader.installedScripts(this)
+        val paddleReady = PaddleModelDownloader.areModelsPresent(this)
         val lodeReady = LodeBenchEngine(this).isInstalled()
-        tvStatus.text = "ScreenAI: base=${if (baseOk) "OK" else "missing"}, packs=${installed.size} | LODE: ${if (lodeReady) "OK" else "not imported"}"
+        tvStatus.text = "ScreenAI: base=${if (baseOk) "OK" else "missing"}, packs=${installed.size} | Paddle: ${if (paddleReady) "OK" else "missing"} | LODE: ${if (lodeReady) "OK" else "not imported"}"
+    }
+
+    private fun downloadPaddleModels() {
+        if (busy) return
+        setBusy(true, "Downloading Paddle ONNX models from Hugging Face (SHA-256 verified)...")
+        uiScope.launch {
+            try {
+                val summary = withContext(Dispatchers.IO) {
+                    PaddleModelDownloader.downloadAll(this@MainActivity) { msg ->
+                        runOnUiThread { tvStatus.text = msg }
+                    }
+                }
+                val msg = String.format(
+                    Locale.US,
+                    "Paddle ONNX ready: %d files (%.2f MiB) verified in %d ms.",
+                    summary.fileCount,
+                    summary.totalBytes / 1048576.0,
+                    summary.elapsedMs,
+                )
+                setBusy(false, msg)
+            } catch (t: Throwable) {
+                setBusy(false, "Paddle download failed: ${t.message}")
+            }
+        }
     }
 
     private fun downloadPacks(scriptKeys: Collection<String>) {
@@ -205,6 +234,7 @@ class MainActivity : AppCompatActivity() {
         ScreenAiNative.nativeUninit()
         ScreenAiNative.nativeMalloptPurge()
         CipdRangeDownloader.deleteAllModels(this)
+        PaddleModelDownloader.deleteModels(this)
         LodeBenchEngine(this).deleteModels()
         buildScriptCheckboxes()
         refreshStatus()

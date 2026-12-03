@@ -70,6 +70,7 @@ data class ConfigResult(
 
 data class EngineCompareRow(
     val engineName: String,
+    val threadsLabel: String,
     val initMs: Double,
     val firstPageMs: Double,
     val medianPageMs: Double,
@@ -77,6 +78,7 @@ data class EngineCompareRow(
     val pssAfterInit: MemSample,
     val pssAfterFirst: MemSample,
     val pssPeak: MemSample,
+    val pssAfterCloseOnly: MemSample?,
     val pssAfterUnload: MemSample,
     val perLangCerPct: Map<String, Double>,
 )
@@ -88,6 +90,14 @@ data class AllowlistCompareResult(
     val scopedMeanCerPct: Double,
     val scopedPeakByScriptMb: Map<String, Double>,
     val installedCount: Int,
+)
+
+data class EngineSwitchStep(
+    val stepLabel: String,
+    val pssBeforeLoad: MemSample,
+    val pssPeak: MemSample,
+    val pssAfterClose: MemSample,
+    val pssAfterPurge: MemSample,
 )
 
 data class IsolationResult(
@@ -151,9 +161,11 @@ object BenchRunner {
         onProgress: (String) -> Unit,
     ): String {
         val device = MemoryMetrics.deviceSummary(context)
+        val perfCores = device.cpu.perfCoreCount
         val modelManifest = CipdRangeDownloader.loadManifest(context)
         val modelDir = CipdRangeDownloader.modelsDir(context).absolutePath
         val installed = CipdRangeDownloader.installedScripts(context)
+        val paddleReady = PaddleModelDownloader.areModelsPresent(context)
         val allPages = loadPages(context)
 
         val euroLatn = allPages.filter { it.category == "euro_latn" }
@@ -173,14 +185,14 @@ object BenchRunner {
         onProgress("Checking linux-arm64 hash parity on ${correctnessPages.size} pages...")
         val (macMatches, linuxMatches) = runCorrectnessPass(context, modelDir, installed, correctnessPages)
 
-        // 2. Fair Engine Comparison on euro pages only, with continuous 50 ms PSS sampler:
-        //    (a) Production ScreenAI row: per-page-script allowlist (Latn->NONE, Cyrl->Cyrl, Grek->Grek)
-        onProgress("Running ScreenAI (2t/2p shared, scoped allowlist) on ${euroAll.size} European pages...")
-        val (saScopedRow, scopedPeakByScriptMb) = runScreenAiEuroScoped(context, modelDir, euroAll, onProgress)
+        // 2. Fair Engine Comparison on European pages only, with continuous 50 ms PSS sampler:
+        //    (a) Production ScreenAI row: auto perfCores (t=p=perfCores), scoped allowlist
+        onProgress("Running ScreenAI (auto ${perfCores}t/${perfCores}p shared, scoped) on ${euroAll.size} European pages...")
+        val (saScopedRow, scopedPeakByScriptMb) = runScreenAiEuroScoped(context, modelDir, perfCores, euroAll, onProgress)
 
         //    (b) Reference ScreenAI row: all downloaded scripts enabled on euro pages only
         onProgress("Running ScreenAI (all scripts enabled) on ${euroAll.size} European pages...")
-        val saAllEnabledRow = runScreenAiEuroAllEnabled(context, modelDir, euroAll, onProgress)
+        val saAllEnabledRow = runScreenAiEuroAllEnabled(context, modelDir, perfCores, euroAll, onProgress)
 
         val allowlistCompare = AllowlistCompareResult(
             allEnabledPeakPssMb = saAllEnabledRow.pssPeak.pssMb(),
@@ -195,7 +207,19 @@ object BenchRunner {
         onProgress("Running official ML Kit (Latin) on ${euroAll.size} European pages...")
         val mlKitRow = runMlKitBench(context, euroAll, onProgress)
 
-        // 4. Optional LODE (if user imported models.zip via SAF) on the exact same European pages (50 ms sampler)
+        // 4. Paddle ONNX (3t AND auto perfCores) + DSM-style hybrid (if Paddle models downloaded)
+        val paddleRows = ArrayList<EngineCompareRow>()
+        var dsmRow: EngineCompareRow? = null
+        if (paddleReady) {
+            onProgress("Running Paddle ONNX (3t) on ${euroAll.size} European pages...")
+            paddleRows.add(runPaddleBench(context, 3, "Paddle ONNX (3t)", euroAll, onProgress))
+            onProgress("Running Paddle ONNX (auto ${perfCores}t) on ${euroAll.size} European pages...")
+            paddleRows.add(runPaddleBench(context, perfCores, "Paddle ONNX (auto ${perfCores}t)", euroAll, onProgress))
+            onProgress("Running DSM-style (ML Kit Latn + Paddle 3t Cyrl/Grek)...")
+            dsmRow = runDsmStyleBench(context, euroLatn, euroCyrl + euroGrek, onProgress)
+        }
+
+        // 5. Optional LODE (if user imported models.zip via SAF) on the exact same European pages
         val lodeRow = if (LodeBenchEngine(context).isInstalled()) {
             onProgress("Running imported LODE on ${euroAll.size} European pages...")
             runLodeBench(context, euroAll, onProgress)
@@ -203,8 +227,24 @@ object BenchRunner {
             null
         }
 
-        // 5. Primary Latin benchmark matrix (no light on/off for Latin; includes REC_BATCH configs)
+        // 6. Engine-switch test ("does the old engine leave RAM?"): ScreenAI -> ML Kit -> Paddle -> ScreenAI
+        val switchPages = euroLatn.take(2)
+        val switchCloseAll = if (paddleReady && switchPages.size >= 2) {
+            onProgress("Running Engine-Switch test (close all + purge)...")
+            runEngineSwitchTest(context, modelDir, perfCores, switchPages, keepMlKitOpen = false)
+        } else {
+            emptyList()
+        }
+        val switchKeepMlKit = if (paddleReady && switchPages.size >= 2) {
+            onProgress("Running Engine-Switch test (ML Kit kept open/cached)...")
+            runEngineSwitchTest(context, modelDir, perfCores, switchPages, keepMlKitOpen = true)
+        } else {
+            emptyList()
+        }
+
+        // 7. Primary Latin benchmark matrix (includes auto perfCores row + REC_BATCH configs)
         val latinConfigs = mutableListOf(
+            BenchConfig("auto (${perfCores}t/${perfCores}p) shared=on batch=8", perfCores, perfCores, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
             BenchConfig("4t/4p shared=on batch=8", 4, 4, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
             BenchConfig("2t/2p shared=on batch=8", 2, 2, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
             BenchConfig("1t/1p shared=on batch=8", 1, 1, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
@@ -222,7 +262,7 @@ object BenchRunner {
             latinResults.add(runSingleConfig(context, modelDir, cfg, euroLatn, onProgress))
         }
 
-        // 6. Optional Japanese light=off vs light=on (only if Jpan pack is downloaded)
+        // 8. Optional Japanese light=off vs light=on (only if Jpan pack is downloaded)
         val jaResults = ArrayList<ConfigResult>()
         if ("Jpan" in installed && jaPages.isNotEmpty()) {
             val jaCfgs = listOf(
@@ -235,7 +275,7 @@ object BenchRunner {
             }
         }
 
-        // 7. Process isolation (:ocr remote service)
+        // 9. Process isolation (:ocr remote service)
         onProgress("Running :ocr isolated process test...")
         val isoPage = euroLatn.firstOrNull() ?: allPages.first()
         val isolation = runIsolationTest(context, modelDir, isoPage)
@@ -245,6 +285,7 @@ object BenchRunner {
             libVer = libVer,
             manifest = modelManifest,
             installed = installed,
+            paddleReady = paddleReady,
             appStartMem = appStartMem,
             correctnessTotal = correctnessPages.size,
             macMatches = macMatches,
@@ -253,10 +294,9 @@ object BenchRunner {
             latinResults = latinResults,
             jaResults = jaResults,
             allowlistCompare = allowlistCompare,
-            saScopedRow = saScopedRow,
-            saAllEnabledRow = saAllEnabledRow,
-            mlKitRow = mlKitRow,
-            lodeRow = lodeRow,
+            engines = listOfNotNull(saScopedRow, saAllEnabledRow, mlKitRow) + paddleRows + listOfNotNull(dsmRow, lodeRow),
+            switchCloseAll = switchCloseAll,
+            switchKeepMlKit = switchKeepMlKit,
             isolation = isolation,
         )
     }
@@ -313,14 +353,10 @@ object BenchRunner {
         return macMatches to linuxMatches
     }
 
-    /**
-     * Production ScreenAI row on European pages only: enables only the page's script
-     * (`Latn -> NONE`, `Cyrl -> Cyrl`, `Grek -> Grek`), 2t/2p shared, with continuous 50 ms PSS sampler.
-     * Also returns per-script-group peak PSS (Latn, Cyrl, Grek).
-     */
     private suspend fun runScreenAiEuroScoped(
         context: Context,
         modelDir: String,
+        perfCores: Int,
         euroAll: List<BenchPage>,
         onProgress: (String) -> Unit,
     ): Pair<EngineCompareRow, Map<String, Double>> {
@@ -349,8 +385,8 @@ object BenchRunner {
             if (pages.isEmpty()) continue
             val allow = if (script == "Latn") "NONE" else script
             ScreenAiNative.configureEnv(
-                numThreads = 2,
-                poolSize = 2,
+                numThreads = perfCores,
+                poolSize = perfCores,
                 sharedModel = true,
                 sharedWeightsCache = true,
                 recBatch = 8,
@@ -420,7 +456,8 @@ object BenchRunner {
 
         val pssAfterUnload = MemoryMetrics.sampleSelf()
         val row = EngineCompareRow(
-            engineName = "ScreenAI (2t/2p shared, scoped)",
+            engineName = "ScreenAI (auto ${perfCores}t/${perfCores}p shared, scoped)",
+            threadsLabel = "auto ${perfCores}t/${perfCores}p (perfCores)",
             initMs = firstInitMs,
             firstPageMs = times.firstOrNull() ?: 0.0,
             medianPageMs = medianOf(times),
@@ -428,19 +465,17 @@ object BenchRunner {
             pssAfterInit = pssAfterInit,
             pssAfterFirst = pssAfterFirst,
             pssPeak = overallPeak,
+            pssAfterCloseOnly = null,
             pssAfterUnload = pssAfterUnload,
             perLangCerPct = perLang.mapValues { it.value.average() },
         )
         return row to peakByScriptMb
     }
 
-    /**
-     * Reference ScreenAI row on European pages only with all downloaded scripts enabled (`enabledScripts = null`),
-     * 2t/2p shared, continuous 50 ms PSS sampler.
-     */
     private suspend fun runScreenAiEuroAllEnabled(
         context: Context,
         modelDir: String,
+        perfCores: Int,
         euroAll: List<BenchPage>,
         onProgress: (String) -> Unit,
     ): EngineCompareRow {
@@ -451,8 +486,8 @@ object BenchRunner {
 
         val pssStart = MemoryMetrics.sampleSelf()
         ScreenAiNative.configureEnv(
-            numThreads = 2,
-            poolSize = 2,
+            numThreads = perfCores,
+            poolSize = perfCores,
             sharedModel = true,
             sharedWeightsCache = true,
             recBatch = 8,
@@ -514,6 +549,7 @@ object BenchRunner {
 
         return EngineCompareRow(
             engineName = "ScreenAI all scripts enabled",
+            threadsLabel = "auto ${perfCores}t/${perfCores}p (perfCores)",
             initMs = initMs,
             firstPageMs = times.firstOrNull() ?: 0.0,
             medianPageMs = medianOf(times),
@@ -521,9 +557,312 @@ object BenchRunner {
             pssAfterInit = pssAfterInit,
             pssAfterFirst = pssFirst,
             pssPeak = peak,
+            pssAfterCloseOnly = null,
             pssAfterUnload = pssAfterUnload,
             perLangCerPct = perLang.mapValues { it.value.average() },
         )
+    }
+
+    private suspend fun runPaddleBench(
+        context: Context,
+        intraThreads: Int,
+        label: String,
+        pages: List<BenchPage>,
+        onProgress: (String) -> Unit,
+    ): EngineCompareRow {
+        System.gc()
+        delay(150)
+        val pssStart = MemoryMetrics.sampleSelf()
+
+        val engine = PaddleOnnxEngine(context, intraThreads)
+        val firstScript = pages.firstOrNull()?.script ?: "Latn"
+        val tInit0 = System.nanoTime()
+        engine.initForScript(firstScript)
+        val initMs = (System.nanoTime() - tInit0) / 1e6
+        val pssAfterInit = MemoryMetrics.sampleSelf()
+
+        var peak = pssAfterInit
+        var pssFirst = pssAfterInit
+        val sampler = CoroutineScope(Dispatchers.Default).launch {
+            while (isActive) {
+                val s = MemoryMetrics.sampleSelf()
+                if (s.totalPssKb > peak.totalPssKb) peak = s
+                delay(50)
+            }
+        }
+
+        val times = ArrayList<Double>(pages.size)
+        val perLang = LinkedHashMap<String, MutableList<Double>>()
+        try {
+            for ((i, page) in pages.withIndex()) {
+                val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
+                val t0 = System.nanoTime()
+                val lines = try {
+                    engine.recognize(bmp, page.script)
+                } finally {
+                    bmp.recycle()
+                }
+                val ms = (System.nanoTime() - t0) / 1e6
+                times.add(ms)
+
+                val s = MemoryMetrics.sampleSelf()
+                if (i == 0) pssFirst = s
+                if (s.totalPssKb > peak.totalPssKb) peak = s
+                if (page.groundTruth.isNotEmpty()) {
+                    perLang.getOrPut(page.lang) { ArrayList() }.add(
+                        CerUtils.cer(page.groundTruth, lines.joinToString("")) * 100.0
+                    )
+                }
+                onProgress("$label: ${i + 1}/${pages.size} (${"%.0f".format(Locale.US, ms)} ms)")
+            }
+        } finally {
+            sampler.cancel()
+        }
+
+        // (a) Close sessions only (DSM behavior)
+        engine.closeSessionsOnly()
+        System.gc()
+        delay(150)
+        val pssAfterCloseOnly = MemoryMetrics.sampleSelf()
+
+        // (b) Close + mallopt(M_PURGE)
+        ScreenAiNative.nativeMalloptPurge()
+        System.gc()
+        delay(150)
+        val pssAfterPurge = MemoryMetrics.sampleSelf()
+
+        return EngineCompareRow(
+            engineName = label,
+            threadsLabel = "$intraThreads intra-op / 1 inter-op",
+            initMs = initMs,
+            firstPageMs = times.firstOrNull() ?: 0.0,
+            medianPageMs = medianOf(times),
+            pssStart = pssStart,
+            pssAfterInit = pssAfterInit,
+            pssAfterFirst = pssFirst,
+            pssPeak = peak,
+            pssAfterCloseOnly = pssAfterCloseOnly,
+            pssAfterUnload = pssAfterPurge,
+            perLangCerPct = perLang.mapValues { it.value.average() },
+        )
+    }
+
+    /** DSM-style hybrid: ML Kit Latin for Latin pages + Paddle ONNX (3t) for Cyrl/Grek pages. */
+    private suspend fun runDsmStyleBench(
+        context: Context,
+        latnPages: List<BenchPage>,
+        nonLatnPages: List<BenchPage>,
+        onProgress: (String) -> Unit,
+    ): EngineCompareRow {
+        System.gc()
+        delay(150)
+        val pssStart = MemoryMetrics.sampleSelf()
+
+        val mlKit = MlKitBenchEngine()
+        val tInit0 = System.nanoTime()
+        mlKit.init()
+        val initMs = (System.nanoTime() - tInit0) / 1e6
+        val pssAfterInit = MemoryMetrics.sampleSelf()
+
+        var peak = pssAfterInit
+        var pssFirst = pssAfterInit
+        val sampler = CoroutineScope(Dispatchers.Default).launch {
+            while (isActive) {
+                val s = MemoryMetrics.sampleSelf()
+                if (s.totalPssKb > peak.totalPssKb) peak = s
+                delay(50)
+            }
+        }
+
+        val times = ArrayList<Double>(latnPages.size + nonLatnPages.size)
+        val perLang = LinkedHashMap<String, MutableList<Double>>()
+        val paddle = PaddleOnnxEngine(context, 3)
+
+        try {
+            for ((i, page) in latnPages.withIndex()) {
+                val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
+                val t0 = System.nanoTime()
+                val lines = try { mlKit.recognize(bmp) } finally { bmp.recycle() }
+                val ms = (System.nanoTime() - t0) / 1e6
+                times.add(ms)
+                val s = MemoryMetrics.sampleSelf()
+                if (i == 0) pssFirst = s
+                if (s.totalPssKb > peak.totalPssKb) peak = s
+                if (page.groundTruth.isNotEmpty()) {
+                    perLang.getOrPut(page.lang) { ArrayList() }.add(CerUtils.cer(page.groundTruth, lines.joinToString("")) * 100.0)
+                }
+                onProgress("DSM-style (ML Kit): ${i + 1}/${latnPages.size + nonLatnPages.size}")
+            }
+            mlKit.closeAndPurge()
+
+            for ((j, page) in nonLatnPages.withIndex()) {
+                val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
+                val t0 = System.nanoTime()
+                val lines = try { paddle.recognize(bmp, page.script) } finally { bmp.recycle() }
+                val ms = (System.nanoTime() - t0) / 1e6
+                times.add(ms)
+                val s = MemoryMetrics.sampleSelf()
+                if (s.totalPssKb > peak.totalPssKb) peak = s
+                if (page.groundTruth.isNotEmpty()) {
+                    perLang.getOrPut(page.lang) { ArrayList() }.add(CerUtils.cer(page.groundTruth, lines.joinToString("")) * 100.0)
+                }
+                onProgress("DSM-style (Paddle 3t): ${latnPages.size + j + 1}/${latnPages.size + nonLatnPages.size}")
+            }
+        } finally {
+            sampler.cancel()
+        }
+
+        paddle.closeSessionsOnly()
+        System.gc()
+        delay(150)
+        val pssAfterCloseOnly = MemoryMetrics.sampleSelf()
+
+        ScreenAiNative.nativeMalloptPurge()
+        System.gc()
+        delay(150)
+        val pssAfterPurge = MemoryMetrics.sampleSelf()
+
+        return EngineCompareRow(
+            engineName = "DSM-style (ML Kit Latn + Paddle 3t)",
+            threadsLabel = "ML Kit internal + Paddle 3t",
+            initMs = initMs,
+            firstPageMs = times.firstOrNull() ?: 0.0,
+            medianPageMs = medianOf(times),
+            pssStart = pssStart,
+            pssAfterInit = pssAfterInit,
+            pssAfterFirst = pssFirst,
+            pssPeak = peak,
+            pssAfterCloseOnly = pssAfterCloseOnly,
+            pssAfterUnload = pssAfterPurge,
+            perLangCerPct = perLang.mapValues { it.value.average() },
+        )
+    }
+
+    /**
+     * Engine-switch test in a single process: ScreenAI -> ML Kit -> Paddle -> ScreenAI (2 euro pages each).
+     * When [keepMlKitOpen] is true, ML Kit stays open/cached across the switch (DSM pattern).
+     */
+    private suspend fun runEngineSwitchTest(
+        context: Context,
+        modelDir: String,
+        perfCores: Int,
+        pages: List<BenchPage>,
+        keepMlKitOpen: Boolean,
+    ): List<EngineSwitchStep> {
+        val steps = ArrayList<EngineSwitchStep>(4)
+        var cachedMlKit: MlKitBenchEngine? = null
+
+        suspend fun sampleRun(label: String, runBlock: suspend () -> Unit, closeBlock: () -> Unit, purgeBlock: () -> Unit) {
+            System.gc()
+            delay(120)
+            val before = MemoryMetrics.sampleSelf()
+            var peak = before
+            val sampler = CoroutineScope(Dispatchers.Default).launch {
+                while (isActive) {
+                    val s = MemoryMetrics.sampleSelf()
+                    if (s.totalPssKb > peak.totalPssKb) peak = s
+                    delay(50)
+                }
+            }
+            try {
+                runBlock()
+                val s = MemoryMetrics.sampleSelf()
+                if (s.totalPssKb > peak.totalPssKb) peak = s
+            } finally {
+                sampler.cancel()
+            }
+            closeBlock()
+            System.gc()
+            delay(150)
+            val afterClose = MemoryMetrics.sampleSelf()
+
+            purgeBlock()
+            System.gc()
+            delay(150)
+            val afterPurge = MemoryMetrics.sampleSelf()
+            steps.add(EngineSwitchStep(label, before, peak, afterClose, afterPurge))
+        }
+
+        // Step 1: ScreenAI
+        sampleRun(
+            label = "1. ScreenAI (${perfCores}t/${perfCores}p)",
+            runBlock = {
+                ScreenAiNative.configureEnv(perfCores, perfCores, sharedModel = true, sharedWeightsCache = true, recBatch = 8, enabledScripts = "NONE")
+                ScreenAiNative.nativeInit(modelDir)
+                ScreenAiNative.nativeSetLightMode(false)
+                for (p in pages) {
+                    val bmp = decodeAssetBitmap(context, "bench_pages/${p.file}")
+                    val rgba = ScreenAiNative.bitmapToRgbaBytes(bmp)
+                    ScreenAiNative.nativePerformOcr(rgba, bmp.width, bmp.height)
+                    bmp.recycle()
+                }
+            },
+            closeBlock = { ScreenAiNative.nativeUninit() },
+            purgeBlock = { ScreenAiNative.nativeMalloptPurge() },
+        )
+
+        // Step 2: ML Kit (either closed or left open/cached)
+        sampleRun(
+            label = if (keepMlKitOpen) "2. ML Kit (kept open)" else "2. ML Kit (closed)",
+            runBlock = {
+                val ml = MlKitBenchEngine()
+                ml.init()
+                cachedMlKit = ml
+                for (p in pages) {
+                    val bmp = decodeAssetBitmap(context, "bench_pages/${p.file}")
+                    try { ml.recognize(bmp) } finally { bmp.recycle() }
+                }
+            },
+            closeBlock = {
+                if (!keepMlKitOpen) {
+                    cachedMlKit?.closeOnly()
+                    cachedMlKit = null
+                }
+            },
+            purgeBlock = { ScreenAiNative.nativeMalloptPurge() },
+        )
+
+        // Step 3: Paddle ONNX (3t)
+        var paddleRef: PaddleOnnxEngine? = null
+        sampleRun(
+            label = "3. Paddle ONNX (3t)",
+            runBlock = {
+                val pad = PaddleOnnxEngine(context, 3)
+                paddleRef = pad
+                for (p in pages) {
+                    val bmp = decodeAssetBitmap(context, "bench_pages/${p.file}")
+                    try { pad.recognize(bmp, p.script) } finally { bmp.recycle() }
+                }
+            },
+            closeBlock = {
+                paddleRef?.closeSessionsOnly()
+                paddleRef = null
+            },
+            purgeBlock = { ScreenAiNative.nativeMalloptPurge() },
+        )
+
+        // Step 4: ScreenAI again
+        sampleRun(
+            label = "4. ScreenAI (${perfCores}t/${perfCores}p)",
+            runBlock = {
+                ScreenAiNative.configureEnv(perfCores, perfCores, sharedModel = true, sharedWeightsCache = true, recBatch = 8, enabledScripts = "NONE")
+                ScreenAiNative.nativeInit(modelDir)
+                ScreenAiNative.nativeSetLightMode(false)
+                for (p in pages) {
+                    val bmp = decodeAssetBitmap(context, "bench_pages/${p.file}")
+                    val rgba = ScreenAiNative.bitmapToRgbaBytes(bmp)
+                    ScreenAiNative.nativePerformOcr(rgba, bmp.width, bmp.height)
+                    bmp.recycle()
+                }
+            },
+            closeBlock = { ScreenAiNative.nativeUninit() },
+            purgeBlock = { ScreenAiNative.nativeMalloptPurge() },
+        )
+
+        // Clean up cached ML Kit after variant 2 completes
+        cachedMlKit?.closeAndPurge()
+        cachedMlKit = null
+        return steps
     }
 
     private suspend fun runSingleConfig(
@@ -705,6 +1044,7 @@ object BenchRunner {
 
         return EngineCompareRow(
             engineName = "ML Kit (Latin)",
+            threadsLabel = "internal (not configurable)",
             initMs = initMs,
             firstPageMs = times.firstOrNull() ?: 0.0,
             medianPageMs = medianOf(times),
@@ -712,6 +1052,7 @@ object BenchRunner {
             pssAfterInit = pssAfterInit,
             pssAfterFirst = pssFirst,
             pssPeak = peak,
+            pssAfterCloseOnly = null,
             pssAfterUnload = pssAfterUnload,
             perLangCerPct = perLang.mapValues { it.value.average() },
         )
@@ -778,6 +1119,7 @@ object BenchRunner {
 
         return EngineCompareRow(
             engineName = "LODE (imported)",
+            threadsLabel = "internal (not configurable)",
             initMs = initMs,
             firstPageMs = times.firstOrNull() ?: 0.0,
             medianPageMs = medianOf(times),
@@ -785,6 +1127,7 @@ object BenchRunner {
             pssAfterInit = pssAfterInit,
             pssAfterFirst = pssFirst,
             pssPeak = peak,
+            pssAfterCloseOnly = null,
             pssAfterUnload = pssAfterUnload,
             perLangCerPct = perLang.mapValues { it.value.average() },
         )
@@ -877,6 +1220,7 @@ object BenchRunner {
         libVer: String,
         manifest: ModelManifest,
         installed: Set<String>,
+        paddleReady: Boolean,
         appStartMem: MemSample,
         correctnessTotal: Int,
         macMatches: Int,
@@ -885,16 +1229,16 @@ object BenchRunner {
         latinResults: List<ConfigResult>,
         jaResults: List<ConfigResult>,
         allowlistCompare: AllowlistCompareResult,
-        saScopedRow: EngineCompareRow,
-        saAllEnabledRow: EngineCompareRow,
-        mlKitRow: EngineCompareRow,
-        lodeRow: EngineCompareRow?,
+        engines: List<EngineCompareRow>,
+        switchCloseAll: List<EngineSwitchStep>,
+        switchKeepMlKit: List<EngineSwitchStep>,
         isolation: IsolationResult,
     ): String = buildString {
-        appendLine("## ScreenAI × ML Kit × LODE Android Bench Report (Stage 5F)")
+        appendLine("## ScreenAI × ML Kit × Paddle ONNX × LODE Android Bench Report (Stage 5F)")
         appendLine("- **Device:** ${device.formatLine()}")
+        appendLine("- **CPU topology:** ${device.cpu.formatLine()}")
         appendLine("- **ScreenAI lib:** `$libVer` (`arm64-v8a`), CIPD `${manifest.cipdPackage}` @ `${manifest.cipdVersion}` (`${manifest.cipdInstance}`)")
-        appendLine("- **Installed packs:** `base` (${"%.2f".format(Locale.US, manifest.base.totalBytes / 1048576.0)} MiB) + ${installed.sorted().joinToString(",").ifEmpty { "none" }} (all-scripts total: ${"%.2f".format(Locale.US, manifest.allUniqueTotalBytes / 1048576.0)} MiB)")
+        appendLine("- **Installed packs:** `base` (${"%.2f".format(Locale.US, manifest.base.totalBytes / 1048576.0)} MiB) + ${installed.sorted().joinToString(",").ifEmpty { "none" }} | Paddle ONNX: ${if (paddleReady) "ready" else "not downloaded"}")
         appendLine("- **App start memory:** ${appStartMem.formatShort()}")
         if (hasMacHashes) {
             appendLine("- **Correctness (separate pass, $correctnessTotal pages):** `$linuxMatches/$correctnessTotal` byte-identical to `linux-arm64`, `$macMatches/$correctnessTotal` to `mac-arm64`")
@@ -903,19 +1247,25 @@ object BenchRunner {
         }
         appendLine()
 
-        val langs = listOf("pt", "es", "fr", "de", "it", "pl", "ru", "uk", "el")
-        val engines = listOfNotNull(saScopedRow, saAllEnabledRow, mlKitRow, lodeRow)
-        appendLine("### Engine Comparison (9 European Pages: PT/ES/FR/DE/IT/PL + RU/UK + EL, 50 ms PSS sampler)")
-        appendLine("| Engine | Init ms | 1st ms | Median ms | Start PSS | Init PSS | 1st PSS | Peak PSS (NatHeap) | After Unload+Purge |")
-        appendLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        appendLine("### Threads Used per Engine")
         for (e in engines) {
+            appendLine("- **${e.engineName}:** ${e.threadsLabel}")
+        }
+        appendLine()
+
+        val langs = listOf("en", "pt", "es", "fr", "de", "it", "pl", "ru", "uk", "el")
+        appendLine("### Engine Comparison (10 European Pages: EN/PT/ES/FR/DE/IT/PL + RU/UK + EL, 50 ms PSS sampler)")
+        appendLine("| Engine | Threads | Init ms | 1st ms | Median ms | Start | Init | 1st | Peak (NatHeap) | After Close Only | After Close+Purge |")
+        appendLine("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for (e in engines) {
+            val closeOnly = e.pssAfterCloseOnly?.let { String.format(Locale.US, "%.1f MB", it.pssMb()) } ?: "-"
             appendLine(
                 String.format(
                     Locale.US,
-                    "| %s | %.0f | %.0f | %.0f | %.1f MB | %.1f MB | %.1f MB | %.1f MB (%.1f) | %.1f MB |",
-                    e.engineName, e.initMs, e.firstPageMs, e.medianPageMs,
+                    "| %s | %s | %.0f | %.0f | %.0f | %.1f MB | %.1f MB | %.1f MB | %.1f MB (%.1f) | %s | %.1f MB |",
+                    e.engineName, e.threadsLabel, e.initMs, e.firstPageMs, e.medianPageMs,
                     e.pssStart.pssMb(), e.pssAfterInit.pssMb(), e.pssAfterFirst.pssMb(),
-                    e.pssPeak.pssMb(), e.pssPeak.nativeHeapMb(), e.pssAfterUnload.pssMb(),
+                    e.pssPeak.pssMb(), e.pssPeak.nativeHeapMb(), closeOnly, e.pssAfterUnload.pssMb(),
                 )
             )
         }
@@ -950,9 +1300,43 @@ object BenchRunner {
                 allowlistCompare.scopedPeakPssMb, perGroup, allowlistCompare.scopedMeanCerPct,
             )
         )
+
+        if (switchCloseAll.isNotEmpty()) {
+            appendLine()
+            appendLine("### Engine-Switch Test (ScreenAI -> ML Kit -> Paddle -> ScreenAI, 2 euro pages each)")
+            appendLine("#### Variant 1: Close & Purge Every Engine on Switch")
+            appendLine("| Step | Before Load | Peak (50 ms) | After Close | After Purge |")
+            appendLine("| --- | ---: | ---: | ---: | ---: |")
+            for (s in switchCloseAll) {
+                appendLine(
+                    String.format(
+                        Locale.US,
+                        "| %s | %.1f MB | %.1f MB | %.1f MB | %.1f MB |",
+                        s.stepLabel, s.pssBeforeLoad.pssMb(), s.pssPeak.pssMb(),
+                        s.pssAfterClose.pssMb(), s.pssAfterPurge.pssMb(),
+                    )
+                )
+            }
+            if (switchKeepMlKit.isNotEmpty()) {
+                appendLine()
+                appendLine("#### Variant 2: ML Kit Left Open & Cached on Switch (DSM pattern)")
+                appendLine("| Step | Before Load | Peak (50 ms) | After Close | After Purge |")
+                appendLine("| --- | ---: | ---: | ---: | ---: |")
+                for (s in switchKeepMlKit) {
+                    appendLine(
+                        String.format(
+                            Locale.US,
+                            "| %s | %.1f MB | %.1f MB | %.1f MB | %.1f MB |",
+                            s.stepLabel, s.pssBeforeLoad.pssMb(), s.pssPeak.pssMb(),
+                            s.pssAfterClose.pssMb(), s.pssAfterPurge.pssMb(),
+                        )
+                    )
+                }
+            }
+        }
         appendLine()
 
-        appendLine("### ScreenAI Latin Matrix (6 EU Latin pages, PSS MB / NatHeap MB)")
+        appendLine("### ScreenAI Latin Matrix (7 EU Latin pages: EN/PT/ES/FR/DE/IT/PL, PSS MB / NatHeap MB)")
         appendLine("| Config | Init ms | 1st ms | Median ms | Start | Init | 1st | Peak (NatHeap) | After Uninit+Purge (rc) | Re-init+1p (ms) |")
         appendLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for (r in latinResults) {
