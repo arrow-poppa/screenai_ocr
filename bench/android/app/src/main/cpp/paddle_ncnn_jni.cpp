@@ -228,7 +228,6 @@ Java_dev_screenai_bench_PpocrNative_nativeNcnnRunPage(
   ncnn::Mat det_out;
   {
     ncnn::Extractor ex = det->net.create_extractor();
-    ex.set_num_threads(det->num_threads);
     ex.input(det->input_name.c_str(), det_in);
     ex.extract(det->output_name.c_str(), det_out);
   }
@@ -264,11 +263,8 @@ Java_dev_screenai_bench_PpocrNative_nativeNcnnRunPage(
     t0 = Clock::now();
     std::vector<ncnn::Mat> rec_outs(boxes.size());
     std::atomic<size_t> next_idx{0};
-    const int total_threads = std::max(2, rec->num_threads);
-    const int t0_threads = std::max(1, total_threads / 2);
-    const int t1_threads = std::max(1, total_threads - t0_threads);
 
-    auto worker = [&](int worker_threads) {
+    auto worker = [&]() {
       while (true) {
         const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
         if (i >= crops.size()) break;
@@ -279,14 +275,13 @@ Java_dev_screenai_bench_PpocrNative_nativeNcnnRunPage(
           std::memcpy(rec_in.channel(c), crops[i].nchw.data() + c * rec_hw, rec_hw * sizeof(float));
         }
         ncnn::Extractor ex = rec->net.create_extractor();
-        ex.set_num_threads(worker_threads);
         ex.input(rec->input_name.c_str(), rec_in);
         ex.extract(rec->output_name.c_str(), rec_outs[i]);
       }
     };
 
-    std::thread th0(worker, t0_threads);
-    std::thread th1(worker, t1_threads);
+    std::thread th0(worker);
+    std::thread th1(worker);
     th0.join();
     th1.join();
     rec_inf_ms += MsSince(t0);
@@ -324,7 +319,6 @@ Java_dev_screenai_bench_PpocrNative_nativeNcnnRunPage(
       ncnn::Mat rec_out;
       {
         ncnn::Extractor ex = rec->net.create_extractor();
-        ex.set_num_threads(rec->num_threads);
         ex.input(rec->input_name.c_str(), rec_in);
         ex.extract(rec->output_name.c_str(), rec_out);
       }

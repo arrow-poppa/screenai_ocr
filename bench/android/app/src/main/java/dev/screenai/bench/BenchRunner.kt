@@ -308,10 +308,9 @@ object BenchRunner {
                 paddleNcnnRows.add(runPaddleNcnnBench(context, t, 1, "Paddle NCNN unbatched (${t}t)", euroAll, onProgress))
             }
             for (t in listOf(2, 3, 4)) {
-                val t0 = maxOf(1, t / 2)
-                val t1 = maxOf(1, t - t0)
-                onProgress("Running Paddle NCNN 2x parallel (${t}t = $t0+$t1) on ${euroAll.size} European pages...")
-                paddleNcnnRows.add(runPaddleNcnnBench(context, t, 2, "Paddle NCNN 2x parallel (${t}t=$t0+$t1)", euroAll, onProgress))
+                val perEx = maxOf(1, t / 2)
+                onProgress("Running Paddle NCNN 2x parallel (${t}t: det=${t}t, rec=${perEx}+${perEx}) on ${euroAll.size} European pages...")
+                paddleNcnnRows.add(runPaddleNcnnBench(context, t, 2, "Paddle NCNN 2x parallel (${t}t: ${perEx}+${perEx})", euroAll, onProgress))
             }
         }
 
@@ -842,9 +841,8 @@ object BenchRunner {
         val pssAfterPurge = MemoryMetrics.sampleSelf()
 
         val thrDesc = if (parallelExtractors >= 2) {
-            val t0 = maxOf(1, numThreads / 2)
-            val t1 = maxOf(1, numThreads - t0)
-            "2 extractors ($t0+$t1) FP16"
+            val perEx = maxOf(1, numThreads / 2)
+            "det=${numThreads}t, rec=2x${perEx}t FP16"
         } else {
             "$numThreads threads FP16"
         }

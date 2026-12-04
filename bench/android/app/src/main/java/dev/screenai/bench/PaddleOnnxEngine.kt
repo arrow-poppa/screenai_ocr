@@ -51,7 +51,7 @@ class PaddleOnnxEngine(
 
     private fun ensureRunOptions(): OrtSession.RunOptions {
         return runOptions ?: OrtSession.RunOptions().apply {
-            addConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0")
+            addRunConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0")
         }.also { runOptions = it }
     }
 

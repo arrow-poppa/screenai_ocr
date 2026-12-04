@@ -55,7 +55,8 @@ class PaddleNcnnEngine(
             val dictFile = PaddleNcnnDownloader.fileFor(context, key, "dict.txt")
             recNorm = parseModelInfo(info, DEFAULT_REC_NORM)
             recDict = loadDict(dictFile)
-            recPtr = PpocrNative.nativeNcnnLoad(param.absolutePath, bin.absolutePath, numThreads)
+            val recThreads = if (parallelExtractors >= 2) maxOf(1, numThreads / 2) else numThreads
+            recPtr = PpocrNative.nativeNcnnLoad(param.absolutePath, bin.absolutePath, recThreads)
             if (recPtr == 0L) {
                 error("Failed to load Paddle NCNN recognizer ($key) from ${param.absolutePath}")
             }
