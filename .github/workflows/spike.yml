@@ -1018,8 +1018,8 @@ jobs:
                   # Block LODE binaries/assets (allow our own open-source liblens_asset_init.so)
                   if ("liblens" in low and base != "liblens_asset_init.so") or "lots_multiscript" in low or "third_party/lens" in low:
                       violations.append(f"LODE proprietary file: {name}")
-                  # Block any non-ML-Kit model/config extensions (including Paddle/Indra/NCNN .onnx/.yml/.param/.bin/meta.json)
-                  if low.endswith((".tflite", ".binarypb", ".pb", ".fst", ".syms", ".onnx", ".yml", ".yaml", ".param", ".bin")) or base in ("det.onnx", "rec.onnx", "rec_cjk.onnx", "rec_rtl.onnx", "meta.json", "model.param", "model.bin"):
+                  # Block any non-ML-Kit model/config extensions (including Paddle/Indra/NCNN .onnx/.yml/.param/.bin/meta.json; allow kotlinx-coroutines DebugProbesKt.bin)
+                  if base != "DebugProbesKt.bin" and (low.endswith((".tflite", ".binarypb", ".pb", ".fst", ".syms", ".onnx", ".yml", ".yaml", ".param", ".bin")) or base in ("det.onnx", "rec.onnx", "rec_cjk.onnx", "rec_rtl.onnx", "meta.json", "model.param", "model.bin")):
                       violations.append(f"Disallowed model/config file: {name}")
 
           print(f"Total APK entries: {len(entries)}")
