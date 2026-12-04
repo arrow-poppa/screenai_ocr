@@ -8,18 +8,20 @@ import android.content.Context
 import android.graphics.Bitmap
 import java.io.File
 import java.nio.FloatBuffer
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.roundToInt
 
 /**
  * Clean-room standard PP-OCR ONNX Runtime pipeline (DB text detector + CTC greedy recognizer).
+ * Shares identical C++ pre/post-processing (`ppocr_common.cpp` via [PpocrNative]),
+ * `detMaxSide=960`, `recHeight=48`, and unbatched 1-line-per-call policy with [PaddleNcnnEngine].
+ * Enables ORT CPU arena shrinkage (`memory.enable_memory_arena_shrinkage = "cpu:0"`) on every run.
  * Keeps at most one detector + one recognizer OrtSession alive at a time; switching scripts
  * closes the previous recognizer session first.
  */
 class PaddleOnnxEngine(
     private val context: Context,
     private val intraOpThreads: Int,
+    private val batched: Boolean = false,
+    private val useXnnpack: Boolean = false,
 ) {
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
     private var detSession: OrtSession? = null
@@ -27,19 +29,35 @@ class PaddleOnnxEngine(
     private var recSession: OrtSession? = null
     private var recInputName: String = "x"
     private var recScriptKey: String? = null
-    private var recDict: List<String> = emptyList()
-
-    private data class Box(val x0: Int, val y0: Int, val x1: Int, val y1: Int)
+    private var recDict: Array<String> = emptyArray()
+    private var runOptions: OrtSession.RunOptions? = null
 
     private fun makeSessionOptions(): OrtSession.SessionOptions =
         OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(intraOpThreads)
-            setInterOpNumThreads(1)
+            if (useXnnpack) {
+                setIntraOpNumThreads(1)
+                setInterOpNumThreads(1)
+                val xnnOpts = mapOf("intra_op_num_threads" to intraOpThreads.toString())
+                val m = this.javaClass.methods.firstOrNull {
+                    it.name == "addXnnpack" && it.parameterTypes.size == 1
+                } ?: throw UnsupportedOperationException("SessionOptions.addXnnpack not present in this ORT AAR")
+                m.invoke(this, xnnOpts)
+            } else {
+                setIntraOpNumThreads(intraOpThreads)
+                setInterOpNumThreads(1)
+            }
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
         }
 
+    private fun ensureRunOptions(): OrtSession.RunOptions {
+        return runOptions ?: OrtSession.RunOptions().apply {
+            addConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0")
+        }.also { runOptions = it }
+    }
+
     fun initForScript(script: String) {
         val key = scriptToModelKey(script)
+        ensureRunOptions()
         if (detSession == null) {
             val detFile = PaddleModelDownloader.fileFor(context, "det", "inference.onnx")
             makeSessionOptions().use { opts ->
@@ -53,7 +71,7 @@ class PaddleOnnxEngine(
             recScriptKey = null
             val recFile = PaddleModelDownloader.fileFor(context, key, "inference.onnx")
             val ymlFile = PaddleModelDownloader.fileFor(context, key, "inference.yml")
-            recDict = parseCharacterDict(ymlFile)
+            recDict = parseCharacterDict(ymlFile).toTypedArray()
             makeSessionOptions().use { opts ->
                 recSession = env.createSession(recFile.absolutePath, opts)
             }
@@ -62,24 +80,206 @@ class PaddleOnnxEngine(
         }
     }
 
-    fun recognize(bitmap: Bitmap, script: String): List<String> {
+    fun recognizeTimed(bitmap: Bitmap, script: String): StageTimedResult {
         initForScript(script)
-        val boxes = detectBoxes(bitmap)
-        if (boxes.isEmpty()) return emptyList()
-        val out = ArrayList<String>(boxes.size)
-        for (b in boxes) {
-            val cw = (b.x1 - b.x0).coerceAtLeast(1)
-            val ch = (b.y1 - b.y0).coerceAtLeast(1)
-            val crop = Bitmap.createBitmap(bitmap, b.x0, b.y0, cw, ch)
-            val text = try {
-                recognizeLine(crop)
-            } finally {
-                crop.recycle()
+        val detSess = detSession ?: return StageTimedResult(emptyList(), 0.0, 0.0, 0.0, 0.0, 0.0)
+        val recSess = recSession ?: return StageTimedResult(emptyList(), 0.0, 0.0, 0.0, 0.0, 0.0)
+        val opts = ensureRunOptions()
+
+        val origW = bitmap.width
+        val origH = bitmap.height
+        val rgba = ScreenAiNative.bitmapToRgbaBytes(bitmap)
+
+        var preMs = 0.0
+        var detInfMs = 0.0
+        var detPostMs = 0.0
+        var recInfMs = 0.0
+        var recPostMs = 0.0
+
+        // 1. Det preprocess (shared C++)
+        var t0 = System.nanoTime()
+        val detDims = IntArray(2)
+        val detNchw = PpocrNative.nativeDetPreprocess(
+            rgba, origW, origH, PaddleNcnnEngine.DET_MAX_SIDE,
+            DET_MEAN, DET_STD, false, detDims
+        )
+        val rw = detDims[0]
+        val rh = detDims[1]
+        preMs += (System.nanoTime() - t0) / 1e6
+
+        // 2. Det inference (ORT with arena shrinkage)
+        t0 = System.nanoTime()
+        val probMap: FloatArray
+        val mapH: Int
+        val mapW: Int
+        OnnxTensor.createTensor(
+            env, FloatBuffer.wrap(detNchw), longArrayOf(1L, 3L, rh.toLong(), rw.toLong())
+        ).use { tensor ->
+            detSess.run(mapOf(detInputName to tensor), opts).use { result ->
+                val outTensor = result[0] as OnnxTensor
+                val shape = outTensor.info.shape
+                mapH = shape[shape.size - 2].toInt()
+                mapW = shape[shape.size - 1].toInt()
+                val fb = outTensor.floatBuffer
+                probMap = FloatArray(fb.remaining())
+                fb.get(probMap)
             }
-            if (text.isNotBlank()) out.add(text)
         }
-        return out
+        detInfMs += (System.nanoTime() - t0) / 1e6
+
+        // 3. Det postprocess (shared C++)
+        t0 = System.nanoTime()
+        val flatBoxes = PpocrNative.nativeDetPostprocess(probMap, mapW, mapH, origW, origH)
+        detPostMs += (System.nanoTime() - t0) / 1e6
+
+        val boxCount = flatBoxes.size / 4
+        if (boxCount == 0) {
+            return StageTimedResult(emptyList(), preMs, detInfMs, detPostMs, recInfMs, recPostMs)
+        }
+
+        // 4. Rec stage: either unbatched (1 line/run, parity with NCNN) or Lookitan-style batched
+        //    (narrowest-first, <= 16 lines/run, batch_lines * padded_width <= 12000, recH = 48).
+        val out = ArrayList<String>(boxCount)
+        val outW = IntArray(1)
+        val recH = PaddleNcnnEngine.REC_HEIGHT
+
+        if (!batched) {
+            for (i in 0 until boxCount) {
+                val x0 = flatBoxes[i * 4]
+                val y0 = flatBoxes[i * 4 + 1]
+                val x1 = flatBoxes[i * 4 + 2]
+                val y1 = flatBoxes[i * 4 + 3]
+
+                t0 = System.nanoTime()
+                val recNchw = PpocrNative.nativeRecPreprocess(
+                    rgba, origW, origH, x0, y0, x1, y1,
+                    recH, PaddleNcnnEngine.REC_MAX_W,
+                    REC_MEAN, REC_STD, false, outW
+                )
+                val tw = outW[0]
+                preMs += (System.nanoTime() - t0) / 1e6
+
+                t0 = System.nanoTime()
+                val logits: FloatArray
+                val steps: Int
+                val classes: Int
+                OnnxTensor.createTensor(
+                    env,
+                    FloatBuffer.wrap(recNchw),
+                    longArrayOf(1L, 3L, recH.toLong(), tw.toLong()),
+                ).use { tensor ->
+                    recSess.run(mapOf(recInputName to tensor), opts).use { result ->
+                        val outTensor = result[0] as OnnxTensor
+                        val shape = outTensor.info.shape
+                        steps = shape[shape.size - 2].toInt()
+                        classes = shape[shape.size - 1].toInt()
+                        val fb = outTensor.floatBuffer
+                        logits = FloatArray(fb.remaining())
+                        fb.get(logits)
+                    }
+                }
+                recInfMs += (System.nanoTime() - t0) / 1e6
+
+                t0 = System.nanoTime()
+                val text = PpocrNative.nativeCtcDecode(logits, steps, classes, recDict)
+                if (text.isNotEmpty()) out.add(text)
+                recPostMs += (System.nanoTime() - t0) / 1e6
+            }
+        } else {
+            data class CropItem(val origIdx: Int, val width: Int, val nchw: FloatArray)
+
+            t0 = System.nanoTime()
+            val crops = ArrayList<CropItem>(boxCount)
+            for (i in 0 until boxCount) {
+                val x0 = flatBoxes[i * 4]
+                val y0 = flatBoxes[i * 4 + 1]
+                val x1 = flatBoxes[i * 4 + 2]
+                val y1 = flatBoxes[i * 4 + 3]
+                val recNchw = PpocrNative.nativeRecPreprocess(
+                    rgba, origW, origH, x0, y0, x1, y1,
+                    recH, PaddleNcnnEngine.REC_MAX_W,
+                    REC_MEAN, REC_STD, false, outW
+                )
+                crops.add(CropItem(i, outW[0], recNchw))
+            }
+            crops.sortBy { it.width }
+            preMs += (System.nanoTime() - t0) / 1e6
+
+            val decodedByOrig = arrayOfNulls<String>(boxCount)
+            var pos = 0
+            while (pos < crops.size) {
+                var end = pos + 1
+                while (end < crops.size && (end - pos) < MAX_BATCH_LINES) {
+                    val candCount = end - pos + 1
+                    val candW = crops[end].width
+                    if (candCount * candW > MAX_BATCH_COLS) break
+                    end++
+                }
+                val batch = crops.subList(pos, end)
+                val bSize = batch.size
+                val paddedW = batch.last().width
+
+                t0 = System.nanoTime()
+                val planeSize = recH * paddedW
+                val sampleSize = 3 * planeSize
+                val batchBuf = FloatArray(bSize * sampleSize)
+                for (k in 0 until bSize) {
+                    val item = batch[k]
+                    val iw = item.width
+                    val srcPlane = recH * iw
+                    val dstSampleOff = k * sampleSize
+                    for (c in 0 until 3) {
+                        val srcChOff = c * srcPlane
+                        val dstChOff = dstSampleOff + c * planeSize
+                        for (y in 0 until recH) {
+                            System.arraycopy(item.nchw, srcChOff + y * iw, batchBuf, dstChOff + y * paddedW, iw)
+                        }
+                    }
+                }
+                preMs += (System.nanoTime() - t0) / 1e6
+
+                t0 = System.nanoTime()
+                val allLogits: FloatArray
+                val steps: Int
+                val classes: Int
+                OnnxTensor.createTensor(
+                    env,
+                    FloatBuffer.wrap(batchBuf),
+                    longArrayOf(bSize.toLong(), 3L, recH.toLong(), paddedW.toLong()),
+                ).use { tensor ->
+                    recSess.run(mapOf(recInputName to tensor), opts).use { result ->
+                        val outTensor = result[0] as OnnxTensor
+                        val shape = outTensor.info.shape
+                        steps = shape[shape.size - 2].toInt()
+                        classes = shape[shape.size - 1].toInt()
+                        val fb = outTensor.floatBuffer
+                        allLogits = FloatArray(fb.remaining())
+                        fb.get(allLogits)
+                    }
+                }
+                recInfMs += (System.nanoTime() - t0) / 1e6
+
+                t0 = System.nanoTime()
+                val itemLogitsSize = steps * classes
+                val itemLogits = FloatArray(itemLogitsSize)
+                for (k in 0 until bSize) {
+                    System.arraycopy(allLogits, k * itemLogitsSize, itemLogits, 0, itemLogitsSize)
+                    decodedByOrig[batch[k].origIdx] = PpocrNative.nativeCtcDecode(itemLogits, steps, classes, recDict)
+                }
+                recPostMs += (System.nanoTime() - t0) / 1e6
+
+                pos = end
+            }
+
+            for (s in decodedByOrig) {
+                if (!s.isNullOrEmpty()) out.add(s)
+            }
+        }
+
+        return StageTimedResult(out, preMs, detInfMs, detPostMs, recInfMs, recPostMs)
     }
+
+    fun recognize(bitmap: Bitmap, script: String): List<String> = recognizeTimed(bitmap, script).lines
 
     /** Closes active ONNX Runtime sessions without calling mallopt(M_PURGE). */
     fun closeSessionsOnly() {
@@ -88,6 +288,8 @@ class PaddleOnnxEngine(
         recScriptKey = null
         detSession?.close()
         detSession = null
+        runOptions?.close()
+        runOptions = null
     }
 
     /** Closes sessions and purges native allocator pages. */
@@ -100,206 +302,6 @@ class PaddleOnnxEngine(
         "Cyrl" -> "cyrl"
         "Grek" -> "grek"
         else -> "latn"
-    }
-
-    // ---- DB text detection (resize to mult-of-32, ImageNet norm, threshold + CC + unclip) ----
-
-    private fun detectBoxes(src: Bitmap): List<Box> {
-        val session = detSession ?: return emptyList()
-        val origW = src.width
-        val origH = src.height
-        val maxSide = 960
-        val ratio = if (max(origW, origH) > maxSide) maxSide.toFloat() / max(origW, origH).toFloat() else 1.0f
-        val rw = (((origW * ratio) / 32f).roundToInt() * 32).coerceAtLeast(32)
-        val rh = (((origH * ratio) / 32f).roundToInt() * 32).coerceAtLeast(32)
-
-        val resized = if (rw == origW && rh == origH) src else Bitmap.createScaledBitmap(src, rw, rh, true)
-        val pixels = IntArray(rw * rh)
-        resized.getPixels(pixels, 0, rw, 0, 0, rw, rh)
-        if (resized !== src) resized.recycle()
-
-        // ImageNet mean/std in RGB order (NCHW)
-        val hw = rw * rh
-        val inputBuf = FloatBuffer.allocate(3 * hw)
-        val arr = inputBuf.array()
-        val meanR = 0.485f; val meanG = 0.456f; val meanB = 0.406f
-        val stdR = 0.229f; val stdG = 0.224f; val stdB = 0.225f
-        for (i in 0 until hw) {
-            val p = pixels[i]
-            val r = ((p ushr 16) and 0xFF) / 255f
-            val g = ((p ushr 8) and 0xFF) / 255f
-            val b = (p and 0xFF) / 255f
-            arr[i] = (r - meanR) / stdR
-            arr[hw + i] = (g - meanG) / stdG
-            arr[2 * hw + i] = (b - meanB) / stdB
-        }
-
-        val probMap: FloatArray
-        val mapH: Int
-        val mapW: Int
-        OnnxTensor.createTensor(env, inputBuf, longArrayOf(1L, 3L, rh.toLong(), rw.toLong())).use { tensor ->
-            session.run(mapOf(detInputName to tensor)).use { result ->
-                val outTensor = result[0] as OnnxTensor
-                val shape = outTensor.info.shape
-                mapH = shape[shape.size - 2].toInt()
-                mapW = shape[shape.size - 1].toInt()
-                val fb = outTensor.floatBuffer
-                probMap = FloatArray(fb.remaining())
-                fb.get(probMap)
-            }
-        }
-
-        // Connected components on probMap >= 0.3, score filter >= 0.5, DB unclip ratio 1.5
-        val thresh = 0.3f
-        val boxThresh = 0.5f
-        val unclipRatio = 1.5f
-        val visited = BooleanArray(mapW * mapH)
-        val queue = IntArray(mapW * mapH)
-        val boxes = ArrayList<Box>()
-        val scaleX = origW.toFloat() / mapW.toFloat()
-        val scaleY = origH.toFloat() / mapH.toFloat()
-
-        for (y in 0 until mapH) {
-            val rowOff = y * mapW
-            for (x in 0 until mapW) {
-                val startIdx = rowOff + x
-                if (visited[startIdx] || probMap[startIdx] < thresh) continue
-
-                var head = 0
-                var tail = 0
-                queue[tail++] = startIdx
-                visited[startIdx] = true
-
-                var minX = x; var maxX = x
-                var minY = y; var maxY = y
-                var area = 0
-
-                while (head < tail) {
-                    val cur = queue[head++]
-                    val cy = cur / mapW
-                    val cx = cur - cy * mapW
-                    area++
-                    if (cx < minX) minX = cx
-                    if (cx > maxX) maxX = cx
-                    if (cy < minY) minY = cy
-                    if (cy > maxY) maxY = cy
-
-                    if (cx > 0) {
-                        val n = cur - 1
-                        if (!visited[n] && probMap[n] >= thresh) { visited[n] = true; queue[tail++] = n }
-                    }
-                    if (cx + 1 < mapW) {
-                        val n = cur + 1
-                        if (!visited[n] && probMap[n] >= thresh) { visited[n] = true; queue[tail++] = n }
-                    }
-                    if (cy > 0) {
-                        val n = cur - mapW
-                        if (!visited[n] && probMap[n] >= thresh) { visited[n] = true; queue[tail++] = n }
-                    }
-                    if (cy + 1 < mapH) {
-                        val n = cur + mapW
-                        if (!visited[n] && probMap[n] >= thresh) { visited[n] = true; queue[tail++] = n }
-                    }
-                }
-
-                val bw = maxX - minX + 1
-                val bh = maxY - minY + 1
-                if (bw < 3 || bh < 3 || area < 9) continue
-
-                // Mean probability inside bounding rect
-                var sum = 0f
-                var cnt = 0
-                for (yy in minY..maxY) {
-                    val ro = yy * mapW
-                    for (xx in minX..maxX) {
-                        sum += probMap[ro + xx]
-                        cnt++
-                    }
-                }
-                if (cnt == 0 || (sum / cnt) < boxThresh) continue
-
-                // Standard DB unclip distance: d = area * unclipRatio / perimeter
-                val rectArea = (bw * bh).toFloat()
-                val perimeter = 2f * (bw + bh).toFloat()
-                val d = rectArea * unclipRatio / perimeter
-                val ux0 = ((minX - d) * scaleX).roundToInt().coerceIn(0, origW - 1)
-                val uy0 = ((minY - d) * scaleY).roundToInt().coerceIn(0, origH - 1)
-                val ux1 = ((maxX + 1 + d) * scaleX).roundToInt().coerceIn(ux0 + 1, origW)
-                val uy1 = ((maxY + 1 + d) * scaleY).roundToInt().coerceIn(uy0 + 1, origH)
-                if (ux1 - ux0 >= 4 && uy1 - uy0 >= 4) {
-                    boxes.add(Box(ux0, uy0, ux1, uy1))
-                }
-            }
-        }
-
-        // Reading order: top-to-bottom, grouping lines within 12 px vertical band left-to-right.
-        boxes.sortWith(Comparator { a, b ->
-            val dy = a.y0 - b.y0
-            if (kotlin.math.abs(dy) <= 12) a.x0.compareTo(b.x0) else dy
-        })
-        return boxes
-    }
-
-    // ---- CTC greedy line recognizer ----
-
-    private fun recognizeLine(crop: Bitmap): String {
-        val session = recSession ?: return ""
-        val targetH = 48
-        val targetW = ((crop.width.toFloat() * targetH / crop.height.toFloat()).roundToInt())
-            .coerceIn(targetH, 1024)
-        val resized = Bitmap.createScaledBitmap(crop, targetW, targetH, true)
-        val pixels = IntArray(targetW * targetH)
-        resized.getPixels(pixels, 0, targetW, 0, 0, targetW, targetH)
-        resized.recycle()
-
-        val hw = targetW * targetH
-        val inputBuf = FloatBuffer.allocate(3 * hw)
-        val arr = inputBuf.array()
-        // PP-OCRv5/v6 rec normalization: (pixel / 255 - 0.5) / 0.5 in RGB/BGR symmetric range [-1, 1]
-        for (i in 0 until hw) {
-            val p = pixels[i]
-            val r = (((p ushr 16) and 0xFF) / 255f - 0.5f) / 0.5f
-            val g = (((p ushr 8) and 0xFF) / 255f - 0.5f) / 0.5f
-            val b = ((p and 0xFF) / 255f - 0.5f) / 0.5f
-            arr[i] = r
-            arr[hw + i] = g
-            arr[2 * hw + i] = b
-        }
-
-        OnnxTensor.createTensor(env, inputBuf, longArrayOf(1L, 3L, targetH.toLong(), targetW.toLong())).use { tensor ->
-            session.run(mapOf(recInputName to tensor)).use { result ->
-                val outTensor = result[0] as OnnxTensor
-                val shape = outTensor.info.shape
-                val steps = shape[shape.size - 2].toInt()
-                val classes = shape[shape.size - 1].toInt()
-                val fb = outTensor.floatBuffer
-                val logits = FloatArray(fb.remaining())
-                fb.get(logits)
-
-                val sb = StringBuilder()
-                var prev = 0
-                for (t in 0 until steps) {
-                    val base = t * classes
-                    var bestIdx = 0
-                    var bestVal = logits[base]
-                    for (c in 1 until classes) {
-                        val v = logits[base + c]
-                        if (v > bestVal) {
-                            bestVal = v
-                            bestIdx = c
-                        }
-                    }
-                    if (bestIdx != 0 && bestIdx != prev) {
-                        val dictIdx = bestIdx - 1
-                        if (dictIdx in recDict.indices) {
-                            sb.append(recDict[dictIdx])
-                        }
-                    }
-                    prev = bestIdx
-                }
-                return sb.toString().trim()
-            }
-        }
     }
 
     /**
@@ -352,5 +354,14 @@ class PaddleOnnxEngine(
                 .replace("\\n", "\n")
         }
         return s
+    }
+
+    companion object {
+        private const val MAX_BATCH_LINES = 16
+        private const val MAX_BATCH_COLS = 12000
+        private val DET_MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
+        private val DET_STD = floatArrayOf(0.229f, 0.224f, 0.225f)
+        private val REC_MEAN = floatArrayOf(0.5f, 0.5f, 0.5f)
+        private val REC_STD = floatArrayOf(0.5f, 0.5f, 0.5f)
     }
 }

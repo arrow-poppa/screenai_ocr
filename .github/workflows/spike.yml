@@ -889,7 +889,27 @@ jobs:
           print(f"Staged {len(merged['pages'])} synthetic OFL PNG pages into APK assets.")
           PY
 
-      - name: Verify pinned Paddle & IndraOCR Hugging Face URLs (1-byte Range probe, no model stored)
+      - name: Fetch Tencent NCNN Android CPU prebuilt (BSD-3, SHA-256 verified) & generate Paddle NCNN pins
+        run: |
+          NCNN_URL="https://github.com/Tencent/ncnn/releases/download/20260526/ncnn-20260526-android.zip"
+          NCNN_SHA="85b18b875488585c2d21360430e0e54abb6c04aa88094b471c20208ab55ff796"
+          curl -sfL -o /tmp/ncnn-android.zip "$NCNN_URL"
+          echo "$NCNN_SHA  /tmp/ncnn-android.zip" | sha256sum -c -
+          rm -rf /tmp/ncnn-android
+          unzip -q /tmp/ncnn-android.zip -d /tmp/ncnn-android
+          NCNN_CMAKE=$(find /tmp/ncnn-android -path '*/arm64-v8a/lib/cmake/ncnn/ncnnConfig.cmake' | head -n 1)
+          test -n "$NCNN_CMAKE"
+          NCNN_DIR=$(dirname "$NCNN_CMAKE")
+          echo "NCNN_DIR=$NCNN_DIR" >> "$GITHUB_ENV"
+          echo "Verified Tencent NCNN 20260526 Android arm64-v8a at $NCNN_DIR"
+
+          MANIFEST_URL="https://github.com/arrow-poppa/chimahon/releases/download/ocr-models-v1/manifest.json"
+          curl -sfL -o /tmp/ncnn_manifest.json "$MANIFEST_URL"
+          python3 -I tools/gen_paddle_ncnn_pins.py \
+            --manifest /tmp/ncnn_manifest.json \
+            --out bench/android/app/src/main/java/dev/screenai/bench/PaddleNcnnPins.kt
+
+      - name: Verify pinned Paddle, IndraOCR & Paddle NCNN URLs (1-byte Range probe, no model stored)
         run: |
           python3 - <<'PY'
           import re, subprocess, sys
@@ -922,17 +942,27 @@ jobs:
           indra_matches = [("indra", indra_repo, indra_rev, fn, sha) for fn, sha in indra_pat.findall(indra_src)]
           assert len(indra_matches) == 4, f"Expected 4 Indra specs, found {len(indra_matches)}"
 
-          all_specs = paddle_matches + indra_matches
-          for key, repo, rev, fname, sha in all_specs:
+          probe_urls = []
+          for key, repo, rev, fname, sha in paddle_matches + indra_matches:
               assert re.fullmatch(r"[0-9a-f]{40}", rev), f"Bad rev for {key}/{fname}: {rev}"
               assert re.fullmatch(r"[0-9a-f]{64}", sha), f"Bad sha256 for {key}/{fname}: {sha}"
-              url = f"https://huggingface.co/{repo}/resolve/{rev}/{fname}"
-              print(f"Probing {key}/{fname}: {url}")
+              probe_urls.append((f"{key}/{fname}", f"https://huggingface.co/{repo}/resolve/{rev}/{fname}"))
+
+          ncnn_src = Path("bench/android/app/src/main/java/dev/screenai/bench/PaddleNcnnPins.kt").read_text()
+          manifest_url = re.search(r'const val MANIFEST_URL\s*=\s*"([^"]+)"', ncnn_src).group(1)
+          probe_urls.append(("ncnn/manifest.json", manifest_url))
+          ncnn_urls = re.findall(r'url\s*=\s*"([^"]+)"', ncnn_src)
+          assert len(ncnn_urls) == 4, f"Expected 4 Paddle NCNN zip URLs, found {len(ncnn_urls)}"
+          for u in ncnn_urls:
+              probe_urls.append((f"ncnn/{Path(u).name}", u))
+
+          for label, url in probe_urls:
+              print(f"Probing {label}: {url}")
               r = subprocess.run(["curl", "-sfL", "-r", "0-0", "-o", "/dev/null", url])
               if r.returncode != 0:
                   print(f"FAIL: curl returned {r.returncode} for {url}", file=sys.stderr)
                   sys.exit(1)
-          print(f"PASS: All {len(all_specs)} pinned Hugging Face URLs (8 Paddle + 4 Indra) returned 2xx (1-byte Range probe).")
+          print(f"PASS: All {len(probe_urls)} pinned URLs (8 Paddle ORT + 4 Indra + 1 manifest + 4 Paddle NCNN) returned 2xx (1-byte Range probe).")
           PY
 
       - name: Build debug APK (arm64-v8a)
@@ -941,9 +971,9 @@ jobs:
           ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
         run: |
           cd bench/android
-          gradle :app:assembleDebug --no-daemon --stacktrace
+          gradle :app:assembleDebug -PncnnDir="$NCNN_DIR" --no-daemon --stacktrace
 
-      - name: Audit APK zip entries (block all CIPD/ScreenAI & LODE files; allow official ML Kit AAR)
+      - name: Audit APK zip entries (block all CIPD/ScreenAI, LODE, ORT & NCNN model files; allow official ML Kit AAR)
         run: |
           APK="bench/android/app/build/outputs/apk/debug/app-debug.apk"
           test -f "$APK"
@@ -988,8 +1018,8 @@ jobs:
                   # Block LODE binaries/assets (allow our own open-source liblens_asset_init.so)
                   if ("liblens" in low and base != "liblens_asset_init.so") or "lots_multiscript" in low or "third_party/lens" in low:
                       violations.append(f"LODE proprietary file: {name}")
-                  # Block any non-ML-Kit model/config extensions (including Paddle/Indra .onnx/.yml/meta.json)
-                  if low.endswith((".tflite", ".binarypb", ".pb", ".fst", ".syms", ".onnx", ".yml", ".yaml")) or base in ("det.onnx", "rec.onnx", "rec_cjk.onnx", "rec_rtl.onnx", "meta.json"):
+                  # Block any non-ML-Kit model/config extensions (including Paddle/Indra/NCNN .onnx/.yml/.param/.bin/meta.json)
+                  if low.endswith((".tflite", ".binarypb", ".pb", ".fst", ".syms", ".onnx", ".yml", ".yaml", ".param", ".bin")) or base in ("det.onnx", "rec.onnx", "rec_cjk.onnx", "rec_rtl.onnx", "meta.json", "model.param", "model.bin"):
                       violations.append(f"Disallowed model/config file: {name}")
 
           print(f"Total APK entries: {len(entries)}")

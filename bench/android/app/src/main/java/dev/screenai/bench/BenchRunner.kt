@@ -68,6 +68,23 @@ data class ConfigResult(
     val perLangCerPct: Map<String, Double>,
 )
 
+data class StageBreakdown(
+    val preMs: Double,
+    val detInfMs: Double,
+    val detPostMs: Double,
+    val recInfMs: Double,
+    val recPostMs: Double,
+    val infOnlyMs: Double,
+)
+
+data class IndraPageDiag(
+    val lang: String,
+    val file: String,
+    val adaptiveFired: Boolean,
+    val adaptiveSide: Int,
+    val lineCount: Int,
+)
+
 data class EngineCompareRow(
     val engineName: String,
     val threadsLabel: String,
@@ -81,6 +98,8 @@ data class EngineCompareRow(
     val pssAfterCloseOnly: MemSample?,
     val pssAfterUnload: MemSample,
     val perLangCerPct: Map<String, Double>,
+    val perLangLineCerPct: Map<String, Double> = emptyMap(),
+    val stages: StageBreakdown? = null,
 )
 
 data class AllowlistCompareResult(
@@ -175,6 +194,7 @@ object BenchRunner {
         val modelDir = CipdRangeDownloader.modelsDir(context).absolutePath
         val installed = CipdRangeDownloader.installedScripts(context)
         val paddleReady = PaddleModelDownloader.areModelsPresent(context)
+        val paddleNcnnReady = PaddleNcnnDownloader.areModelsPresent(context)
         val indraReady = IndraModelDownloader.areModelsPresent(context)
         val allPages = loadPages(context)
 
@@ -245,28 +265,66 @@ object BenchRunner {
         }
 
         // =========================================================================
-        // 2. ML Kit -> Paddle -> DSM-style -> LODE -> Engine-Switch -> :ocr isolation
+        // 2. Clean-unload engines BEFORE leaking engines:
+        //    (a) Paddle ORT unbatched (2t/3t/4t)
+        //    (b) Paddle ORT batched, Lookitan-style (2t/3t/4t + optional XNNPACK 3t)
+        //    IndraOCR (2t/3t/4t)
+        //    (c) Paddle NCNN unbatched (2t/3t/4t)
+        //    (c2) Paddle NCNN 2 parallel extractors (2t/3t/4t)
+        // =========================================================================
+        val paddleRows = ArrayList<EngineCompareRow>()
+        var xnnpackNote: String? = null
+        if (paddleReady) {
+            for (t in listOf(2, 3, 4)) {
+                onProgress("Running Paddle ORT unbatched (${t}t) on ${euroAll.size} European pages...")
+                paddleRows.add(runPaddleBench(context, t, "Paddle ORT unbatched (${t}t)", euroAll, batched = false, useXnnpack = false, onProgress))
+            }
+            for (t in listOf(2, 3, 4)) {
+                onProgress("Running Paddle ORT batched (${t}t) on ${euroAll.size} European pages...")
+                paddleRows.add(runPaddleBench(context, t, "Paddle ORT batched (${t}t)", euroAll, batched = true, useXnnpack = false, onProgress))
+            }
+            onProgress("Running Paddle ORT batched + XNNPACK EP (3t) on ${euroAll.size} European pages...")
+            val xnnRes = runCatching {
+                runPaddleBench(context, 3, "Paddle ORT batched + XNNPACK (3t)", euroAll, batched = true, useXnnpack = true, onProgress)
+            }
+            xnnRes.onSuccess { paddleRows.add(it) }
+                .onFailure { xnnpackNote = "Paddle ORT + XNNPACK EP (3t) unavailable: ${it.message}" }
+        }
+
+        val indraRows = ArrayList<EngineCompareRow>()
+        val indraDiags = ArrayList<IndraPageDiag>()
+        if (indraReady) {
+            for (t in listOf(2, 3, 4)) {
+                onProgress("Running IndraOCR (${t}t) on ${euroAll.size} European pages...")
+                val diagTarget = if (t == 3) indraDiags else null
+                indraRows.add(runIndraBench(context, t, "IndraOCR (${t}t)", euroAll, diagTarget, onProgress))
+            }
+        }
+
+        val paddleNcnnRows = ArrayList<EngineCompareRow>()
+        if (paddleNcnnReady) {
+            for (t in listOf(2, 3, 4)) {
+                onProgress("Running Paddle NCNN unbatched (${t}t) on ${euroAll.size} European pages...")
+                paddleNcnnRows.add(runPaddleNcnnBench(context, t, 1, "Paddle NCNN unbatched (${t}t)", euroAll, onProgress))
+            }
+            for (t in listOf(2, 3, 4)) {
+                val t0 = maxOf(1, t / 2)
+                val t1 = maxOf(1, t - t0)
+                onProgress("Running Paddle NCNN 2x parallel (${t}t = $t0+$t1) on ${euroAll.size} European pages...")
+                paddleNcnnRows.add(runPaddleNcnnBench(context, t, 2, "Paddle NCNN 2x parallel (${t}t=$t0+$t1)", euroAll, onProgress))
+            }
+        }
+
+        // =========================================================================
+        // 3. Leaking engines LAST: ML Kit -> DSM-style -> LODE -> Engine-Switch -> :ocr isolation
         // =========================================================================
         onProgress("Running official ML Kit (Latin) on ${euroAll.size} European pages...")
         val mlKitRow = runMlKitBench(context, euroAll, onProgress)
 
-        val paddleRows = ArrayList<EngineCompareRow>()
         var dsmRow: EngineCompareRow? = null
         if (paddleReady) {
-            onProgress("Running Paddle ONNX (3t) on ${euroAll.size} European pages...")
-            paddleRows.add(runPaddleBench(context, 3, "Paddle ONNX (3t)", euroAll, onProgress))
-            onProgress("Running Paddle ONNX (auto half cores=${autoThreads}t) on ${euroAll.size} European pages...")
-            paddleRows.add(runPaddleBench(context, autoThreads, "Paddle ONNX (auto half cores=${autoThreads}t)", euroAll, onProgress))
             onProgress("Running DSM-style (ML Kit Latn + Paddle 3t Cyrl/Grek)...")
             dsmRow = runDsmStyleBench(context, euroLatn, euroCyrl + euroGrek, onProgress)
-        }
-
-        val indraRows = ArrayList<EngineCompareRow>()
-        if (indraReady) {
-            onProgress("Running IndraOCR (3t) on ${euroAll.size} European pages...")
-            indraRows.add(runIndraBench(context, 3, "IndraOCR (3t)", euroAll, onProgress))
-            onProgress("Running IndraOCR (auto half cores=${autoThreads}t) on ${euroAll.size} European pages...")
-            indraRows.add(runIndraBench(context, autoThreads, "IndraOCR (auto half cores=${autoThreads}t)", euroAll, onProgress))
         }
 
         val lodeDiags = ArrayList<LodePageDiag>()
@@ -278,15 +336,16 @@ object BenchRunner {
         }
 
         val switchPages = euroLatn.take(2)
-        val switchCloseAll = if ((paddleReady || indraReady) && switchPages.size >= 2) {
+        val hasAnySecondary = paddleReady || indraReady || paddleNcnnReady
+        val switchCloseAll = if (hasAnySecondary && switchPages.size >= 2) {
             onProgress("Running Engine-Switch test (close all + purge)...")
-            runEngineSwitchTest(context, modelDir, autoThreads, switchPages, paddleReady, indraReady, keepMlKitOpen = false)
+            runEngineSwitchTest(context, modelDir, autoThreads, switchPages, paddleReady, indraReady, paddleNcnnReady, keepMlKitOpen = false)
         } else {
             emptyList()
         }
-        val switchKeepMlKit = if ((paddleReady || indraReady) && switchPages.size >= 2) {
+        val switchKeepMlKit = if (hasAnySecondary && switchPages.size >= 2) {
             onProgress("Running Engine-Switch test (ML Kit kept open/cached)...")
-            runEngineSwitchTest(context, modelDir, autoThreads, switchPages, paddleReady, indraReady, keepMlKitOpen = true)
+            runEngineSwitchTest(context, modelDir, autoThreads, switchPages, paddleReady, indraReady, paddleNcnnReady, keepMlKitOpen = true)
         } else {
             emptyList()
         }
@@ -301,6 +360,7 @@ object BenchRunner {
             manifest = modelManifest,
             installed = installed,
             paddleReady = paddleReady,
+            paddleNcnnReady = paddleNcnnReady,
             indraReady = indraReady,
             appStartMem = appStartMem,
             correctnessTotal = correctnessPages.size,
@@ -310,7 +370,9 @@ object BenchRunner {
             latinResults = latinResults,
             jaResults = jaResults,
             allowlistCompare = allowlistCompare,
-            engines = listOfNotNull(saScopedRow, saAllEnabledRow, mlKitRow) + paddleRows + listOfNotNull(dsmRow) + indraRows + listOfNotNull(lodeRow),
+            engines = listOfNotNull(saScopedRow, saAllEnabledRow) + paddleRows + indraRows + paddleNcnnRows + listOfNotNull(mlKitRow, dsmRow, lodeRow),
+            xnnpackNote = xnnpackNote,
+            indraDiags = indraDiags,
             lodeDiags = lodeDiags,
             switchCloseAll = switchCloseAll,
             switchKeepMlKit = switchKeepMlKit,
@@ -396,6 +458,7 @@ object BenchRunner {
         val peakByScriptMb = LinkedHashMap<String, Double>()
         val times = ArrayList<Double>(euroAll.size)
         val perLang = LinkedHashMap<String, MutableList<Double>>()
+        val perLangLine = LinkedHashMap<String, MutableList<Double>>()
         var globalIdx = 0
 
         for ((script, pages) in byScript) {
@@ -454,8 +517,9 @@ object BenchRunner {
                     if (s.totalPssKb > overallPeak.totalPssKb) overallPeak = s
 
                     if (page.groundTruth.isNotEmpty()) {
-                        val hyp = ScreenAiNative.decodeVisualAnnotationLines(pb).joinToString("")
-                        perLang.getOrPut(page.lang) { ArrayList() }.add(CerUtils.cer(page.groundTruth, hyp) * 100.0)
+                        val hypLines = ScreenAiNative.decodeVisualAnnotationLines(pb)
+                        perLang.getOrPut(page.lang) { ArrayList() }.add(CerUtils.cer(page.groundTruth, hypLines.joinToString("")) * 100.0)
+                        perLangLine.getOrPut(page.lang) { ArrayList() }.add(CerUtils.lineMatchedCer(page.groundTruth, hypLines) * 100.0)
                     }
                     globalIdx++
                     onProgress("ScreenAI scoped ($script): $globalIdx/${euroAll.size} (${"%.0f".format(Locale.US, ms)} ms)")
@@ -485,6 +549,7 @@ object BenchRunner {
             pssAfterCloseOnly = null,
             pssAfterUnload = pssAfterUnload,
             perLangCerPct = perLang.mapValues { it.value.average() },
+            perLangLineCerPct = perLangLine.mapValues { it.value.average() },
         )
         return row to peakByScriptMb
     }
@@ -530,6 +595,7 @@ object BenchRunner {
 
         val times = ArrayList<Double>(euroAll.size)
         val perLang = LinkedHashMap<String, MutableList<Double>>()
+        val perLangLine = LinkedHashMap<String, MutableList<Double>>()
         try {
             for ((i, page) in euroAll.withIndex()) {
                 val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
@@ -549,8 +615,9 @@ object BenchRunner {
                 if (s.totalPssKb > peak.totalPssKb) peak = s
 
                 if (page.groundTruth.isNotEmpty()) {
-                    val hyp = ScreenAiNative.decodeVisualAnnotationLines(pb).joinToString("")
-                    perLang.getOrPut(page.lang) { ArrayList() }.add(CerUtils.cer(page.groundTruth, hyp) * 100.0)
+                    val hypLines = ScreenAiNative.decodeVisualAnnotationLines(pb)
+                    perLang.getOrPut(page.lang) { ArrayList() }.add(CerUtils.cer(page.groundTruth, hypLines.joinToString("")) * 100.0)
+                    perLangLine.getOrPut(page.lang) { ArrayList() }.add(CerUtils.lineMatchedCer(page.groundTruth, hypLines) * 100.0)
                 }
                 onProgress("ScreenAI all-enabled: ${i + 1}/${euroAll.size} (${"%.0f".format(Locale.US, ms)} ms)")
             }
@@ -577,6 +644,7 @@ object BenchRunner {
             pssAfterCloseOnly = null,
             pssAfterUnload = pssAfterUnload,
             perLangCerPct = perLang.mapValues { it.value.average() },
+            perLangLineCerPct = perLangLine.mapValues { it.value.average() },
         )
     }
 
@@ -585,13 +653,15 @@ object BenchRunner {
         intraThreads: Int,
         label: String,
         pages: List<BenchPage>,
+        batched: Boolean,
+        useXnnpack: Boolean,
         onProgress: (String) -> Unit,
     ): EngineCompareRow {
         System.gc()
         delay(150)
         val pssStart = MemoryMetrics.sampleSelf()
 
-        val engine = PaddleOnnxEngine(context, intraThreads)
+        val engine = PaddleOnnxEngine(context, intraThreads, batched = batched, useXnnpack = useXnnpack)
         val firstScript = pages.firstOrNull()?.script ?: "Latn"
         val tInit0 = System.nanoTime()
         engine.initForScript(firstScript)
@@ -609,48 +679,63 @@ object BenchRunner {
         }
 
         val times = ArrayList<Double>(pages.size)
+        val preTimes = ArrayList<Double>(pages.size)
+        val detInfTimes = ArrayList<Double>(pages.size)
+        val detPostTimes = ArrayList<Double>(pages.size)
+        val recInfTimes = ArrayList<Double>(pages.size)
+        val recPostTimes = ArrayList<Double>(pages.size)
+        val infOnlyTimes = ArrayList<Double>(pages.size)
         val perLang = LinkedHashMap<String, MutableList<Double>>()
+        val perLangLine = LinkedHashMap<String, MutableList<Double>>()
         try {
             for ((i, page) in pages.withIndex()) {
                 val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
                 val t0 = System.nanoTime()
-                val lines = try {
-                    engine.recognize(bmp, page.script)
+                val res = try {
+                    engine.recognizeTimed(bmp, page.script)
                 } finally {
                     bmp.recycle()
                 }
                 val ms = (System.nanoTime() - t0) / 1e6
                 times.add(ms)
+                preTimes.add(res.preMs)
+                detInfTimes.add(res.detInfMs)
+                detPostTimes.add(res.detPostMs)
+                recInfTimes.add(res.recInfMs)
+                recPostTimes.add(res.recPostMs)
+                infOnlyTimes.add(res.infOnlyMs)
 
                 val s = MemoryMetrics.sampleSelf()
                 if (i == 0) pssFirst = s
                 if (s.totalPssKb > peak.totalPssKb) peak = s
                 if (page.groundTruth.isNotEmpty()) {
                     perLang.getOrPut(page.lang) { ArrayList() }.add(
-                        CerUtils.cer(page.groundTruth, lines.joinToString("")) * 100.0
+                        CerUtils.cer(page.groundTruth, res.lines.joinToString("")) * 100.0
+                    )
+                    perLangLine.getOrPut(page.lang) { ArrayList() }.add(
+                        CerUtils.lineMatchedCer(page.groundTruth, res.lines) * 100.0
                     )
                 }
-                onProgress("$label: ${i + 1}/${pages.size} (${"%.0f".format(Locale.US, ms)} ms)")
+                onProgress("$label: ${i + 1}/${pages.size} (inf ${"%.0f".format(Locale.US, res.infOnlyMs)} / tot ${"%.0f".format(Locale.US, ms)} ms)")
             }
         } finally {
             sampler.cancel()
         }
 
-        // (a) Close sessions only (DSM behavior)
         engine.closeSessionsOnly()
         System.gc()
         delay(150)
         val pssAfterCloseOnly = MemoryMetrics.sampleSelf()
 
-        // (b) Close + mallopt(M_PURGE)
         ScreenAiNative.nativeMalloptPurge()
         System.gc()
         delay(150)
         val pssAfterPurge = MemoryMetrics.sampleSelf()
 
+        val epTag = if (useXnnpack) "XNNPACK ${intraThreads}t" else "$intraThreads intra-op / 1 inter-op"
         return EngineCompareRow(
             engineName = label,
-            threadsLabel = "$intraThreads intra-op / 1 inter-op",
+            threadsLabel = epTag,
             initMs = initMs,
             firstPageMs = times.firstOrNull() ?: 0.0,
             medianPageMs = medianOf(times),
@@ -661,6 +746,130 @@ object BenchRunner {
             pssAfterCloseOnly = pssAfterCloseOnly,
             pssAfterUnload = pssAfterPurge,
             perLangCerPct = perLang.mapValues { it.value.average() },
+            perLangLineCerPct = perLangLine.mapValues { it.value.average() },
+            stages = StageBreakdown(
+                preMs = medianOf(preTimes),
+                detInfMs = medianOf(detInfTimes),
+                detPostMs = medianOf(detPostTimes),
+                recInfMs = medianOf(recInfTimes),
+                recPostMs = medianOf(recPostTimes),
+                infOnlyMs = medianOf(infOnlyTimes),
+            ),
+        )
+    }
+
+    private suspend fun runPaddleNcnnBench(
+        context: Context,
+        numThreads: Int,
+        parallelExtractors: Int,
+        label: String,
+        pages: List<BenchPage>,
+        onProgress: (String) -> Unit,
+    ): EngineCompareRow {
+        System.gc()
+        delay(150)
+        val pssStart = MemoryMetrics.sampleSelf()
+
+        val engine = PaddleNcnnEngine(context, numThreads, parallelExtractors)
+        val firstScript = pages.firstOrNull()?.script ?: "Latn"
+        val tInit0 = System.nanoTime()
+        engine.initForScript(firstScript)
+        val initMs = (System.nanoTime() - tInit0) / 1e6
+        val pssAfterInit = MemoryMetrics.sampleSelf()
+
+        var peak = pssAfterInit
+        var pssFirst = pssAfterInit
+        val sampler = CoroutineScope(Dispatchers.Default).launch {
+            while (isActive) {
+                val s = MemoryMetrics.sampleSelf()
+                if (s.totalPssKb > peak.totalPssKb) peak = s
+                delay(50)
+            }
+        }
+
+        val times = ArrayList<Double>(pages.size)
+        val preTimes = ArrayList<Double>(pages.size)
+        val detInfTimes = ArrayList<Double>(pages.size)
+        val detPostTimes = ArrayList<Double>(pages.size)
+        val recInfTimes = ArrayList<Double>(pages.size)
+        val recPostTimes = ArrayList<Double>(pages.size)
+        val infOnlyTimes = ArrayList<Double>(pages.size)
+        val perLang = LinkedHashMap<String, MutableList<Double>>()
+        val perLangLine = LinkedHashMap<String, MutableList<Double>>()
+        try {
+            for ((i, page) in pages.withIndex()) {
+                val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
+                val t0 = System.nanoTime()
+                val res = try {
+                    engine.recognizeTimed(bmp, page.script)
+                } finally {
+                    bmp.recycle()
+                }
+                val ms = (System.nanoTime() - t0) / 1e6
+                times.add(ms)
+                preTimes.add(res.preMs)
+                detInfTimes.add(res.detInfMs)
+                detPostTimes.add(res.detPostMs)
+                recInfTimes.add(res.recInfMs)
+                recPostTimes.add(res.recPostMs)
+                infOnlyTimes.add(res.infOnlyMs)
+
+                val s = MemoryMetrics.sampleSelf()
+                if (i == 0) pssFirst = s
+                if (s.totalPssKb > peak.totalPssKb) peak = s
+                if (page.groundTruth.isNotEmpty()) {
+                    perLang.getOrPut(page.lang) { ArrayList() }.add(
+                        CerUtils.cer(page.groundTruth, res.lines.joinToString("")) * 100.0
+                    )
+                    perLangLine.getOrPut(page.lang) { ArrayList() }.add(
+                        CerUtils.lineMatchedCer(page.groundTruth, res.lines) * 100.0
+                    )
+                }
+                onProgress("$label: ${i + 1}/${pages.size} (inf ${"%.0f".format(Locale.US, res.infOnlyMs)} / tot ${"%.0f".format(Locale.US, ms)} ms)")
+            }
+        } finally {
+            sampler.cancel()
+        }
+
+        engine.closeSessionsOnly()
+        System.gc()
+        delay(150)
+        val pssAfterCloseOnly = MemoryMetrics.sampleSelf()
+
+        ScreenAiNative.nativeMalloptPurge()
+        System.gc()
+        delay(150)
+        val pssAfterPurge = MemoryMetrics.sampleSelf()
+
+        val thrDesc = if (parallelExtractors >= 2) {
+            val t0 = maxOf(1, numThreads / 2)
+            val t1 = maxOf(1, numThreads - t0)
+            "2 extractors ($t0+$t1) FP16"
+        } else {
+            "$numThreads threads FP16"
+        }
+        return EngineCompareRow(
+            engineName = label,
+            threadsLabel = thrDesc,
+            initMs = initMs,
+            firstPageMs = times.firstOrNull() ?: 0.0,
+            medianPageMs = medianOf(times),
+            pssStart = pssStart,
+            pssAfterInit = pssAfterInit,
+            pssAfterFirst = pssFirst,
+            pssPeak = peak,
+            pssAfterCloseOnly = pssAfterCloseOnly,
+            pssAfterUnload = pssAfterPurge,
+            perLangCerPct = perLang.mapValues { it.value.average() },
+            perLangLineCerPct = perLangLine.mapValues { it.value.average() },
+            stages = StageBreakdown(
+                preMs = medianOf(preTimes),
+                detInfMs = medianOf(detInfTimes),
+                detPostMs = medianOf(detPostTimes),
+                recInfMs = medianOf(recInfTimes),
+                recPostMs = medianOf(recPostTimes),
+                infOnlyMs = medianOf(infOnlyTimes),
+            ),
         )
     }
 
@@ -693,7 +902,8 @@ object BenchRunner {
 
         val times = ArrayList<Double>(latnPages.size + nonLatnPages.size)
         val perLang = LinkedHashMap<String, MutableList<Double>>()
-        val paddle = PaddleOnnxEngine(context, 3)
+        val perLangLine = LinkedHashMap<String, MutableList<Double>>()
+        val paddle = PaddleOnnxEngine(context, 3, batched = true)
 
         try {
             for ((i, page) in latnPages.withIndex()) {
@@ -707,6 +917,7 @@ object BenchRunner {
                 if (s.totalPssKb > peak.totalPssKb) peak = s
                 if (page.groundTruth.isNotEmpty()) {
                     perLang.getOrPut(page.lang) { ArrayList() }.add(CerUtils.cer(page.groundTruth, lines.joinToString("")) * 100.0)
+                    perLangLine.getOrPut(page.lang) { ArrayList() }.add(CerUtils.lineMatchedCer(page.groundTruth, lines) * 100.0)
                 }
                 onProgress("DSM-style (ML Kit): ${i + 1}/${latnPages.size + nonLatnPages.size}")
             }
@@ -722,6 +933,7 @@ object BenchRunner {
                 if (s.totalPssKb > peak.totalPssKb) peak = s
                 if (page.groundTruth.isNotEmpty()) {
                     perLang.getOrPut(page.lang) { ArrayList() }.add(CerUtils.cer(page.groundTruth, lines.joinToString("")) * 100.0)
+                    perLangLine.getOrPut(page.lang) { ArrayList() }.add(CerUtils.lineMatchedCer(page.groundTruth, lines) * 100.0)
                 }
                 onProgress("DSM-style (Paddle 3t): ${latnPages.size + j + 1}/${latnPages.size + nonLatnPages.size}")
             }
@@ -741,7 +953,7 @@ object BenchRunner {
 
         return EngineCompareRow(
             engineName = "DSM-style (ML Kit Latn + Paddle 3t)",
-            threadsLabel = "ML Kit internal + Paddle 3t",
+            threadsLabel = "ML Kit internal + Paddle 3t batched",
             initMs = initMs,
             firstPageMs = times.firstOrNull() ?: 0.0,
             medianPageMs = medianOf(times),
@@ -752,6 +964,7 @@ object BenchRunner {
             pssAfterCloseOnly = pssAfterCloseOnly,
             pssAfterUnload = pssAfterPurge,
             perLangCerPct = perLang.mapValues { it.value.average() },
+            perLangLineCerPct = perLangLine.mapValues { it.value.average() },
         )
     }
 
@@ -760,6 +973,7 @@ object BenchRunner {
         intraThreads: Int,
         label: String,
         pages: List<BenchPage>,
+        diagOut: MutableList<IndraPageDiag>?,
         onProgress: (String) -> Unit,
     ): EngineCompareRow {
         System.gc()
@@ -783,28 +997,54 @@ object BenchRunner {
         }
 
         val times = ArrayList<Double>(pages.size)
+        val preTimes = ArrayList<Double>(pages.size)
+        val detInfTimes = ArrayList<Double>(pages.size)
+        val detPostTimes = ArrayList<Double>(pages.size)
+        val recInfTimes = ArrayList<Double>(pages.size)
+        val recPostTimes = ArrayList<Double>(pages.size)
+        val infOnlyTimes = ArrayList<Double>(pages.size)
         val perLang = LinkedHashMap<String, MutableList<Double>>()
+        val perLangLine = LinkedHashMap<String, MutableList<Double>>()
         try {
             for ((i, page) in pages.withIndex()) {
                 val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
                 val t0 = System.nanoTime()
-                val lines = try {
-                    engine.recognize(bmp)
+                val res = try {
+                    engine.recognizeTimed(bmp)
                 } finally {
                     bmp.recycle()
                 }
                 val ms = (System.nanoTime() - t0) / 1e6
                 times.add(ms)
+                preTimes.add(res.preMs)
+                detInfTimes.add(res.detInfMs)
+                detPostTimes.add(res.detPostMs)
+                recInfTimes.add(res.recInfMs)
+                recPostTimes.add(res.recPostMs)
+                infOnlyTimes.add(res.infOnlyMs)
+
+                diagOut?.add(
+                    IndraPageDiag(
+                        lang = page.lang,
+                        file = page.file,
+                        adaptiveFired = res.adaptiveFired,
+                        adaptiveSide = res.adaptiveSide,
+                        lineCount = res.lines.size,
+                    )
+                )
 
                 val s = MemoryMetrics.sampleSelf()
                 if (i == 0) pssFirst = s
                 if (s.totalPssKb > peak.totalPssKb) peak = s
                 if (page.groundTruth.isNotEmpty()) {
                     perLang.getOrPut(page.lang) { ArrayList() }.add(
-                        CerUtils.cer(page.groundTruth, lines.joinToString("")) * 100.0
+                        CerUtils.cer(page.groundTruth, res.lines.joinToString("")) * 100.0
+                    )
+                    perLangLine.getOrPut(page.lang) { ArrayList() }.add(
+                        CerUtils.lineMatchedCer(page.groundTruth, res.lines) * 100.0
                     )
                 }
-                onProgress("$label: ${i + 1}/${pages.size} (${"%.0f".format(Locale.US, ms)} ms)")
+                onProgress("$label: ${i + 1}/${pages.size} (inf ${"%.0f".format(Locale.US, res.infOnlyMs)} / tot ${"%.0f".format(Locale.US, ms)} ms)")
             }
         } finally {
             sampler.cancel()
@@ -833,6 +1073,15 @@ object BenchRunner {
             pssAfterCloseOnly = pssAfterCloseOnly,
             pssAfterUnload = pssAfterPurge,
             perLangCerPct = perLang.mapValues { it.value.average() },
+            perLangLineCerPct = perLangLine.mapValues { it.value.average() },
+            stages = StageBreakdown(
+                preMs = medianOf(preTimes),
+                detInfMs = medianOf(detInfTimes),
+                detPostMs = medianOf(detPostTimes),
+                recInfMs = medianOf(recInfTimes),
+                recPostMs = medianOf(recPostTimes),
+                infOnlyMs = medianOf(infOnlyTimes),
+            ),
         )
     }
 
@@ -847,9 +1096,10 @@ object BenchRunner {
         pages: List<BenchPage>,
         paddleReady: Boolean,
         indraReady: Boolean,
+        paddleNcnnReady: Boolean,
         keepMlKitOpen: Boolean,
     ): List<EngineSwitchStep> {
-        val steps = ArrayList<EngineSwitchStep>(5)
+        val steps = ArrayList<EngineSwitchStep>(6)
         var cachedMlKit: MlKitBenchEngine? = null
 
         suspend fun sampleRun(label: String, runBlock: suspend () -> Unit, closeBlock: () -> Unit, purgeBlock: () -> Unit) {
@@ -964,9 +1214,30 @@ object BenchRunner {
             )
         }
 
-        // Step 5: ScreenAI again
+        // Step 5: Paddle NCNN (3t)
+        if (paddleNcnnReady) {
+            var ncnnRef: PaddleNcnnEngine? = null
+            sampleRun(
+                label = "5. Paddle NCNN (3t)",
+                runBlock = {
+                    val ncnn = PaddleNcnnEngine(context, 3, 1)
+                    ncnnRef = ncnn
+                    for (p in pages) {
+                        val bmp = decodeAssetBitmap(context, "bench_pages/${p.file}")
+                        try { ncnn.recognize(bmp, p.script) } finally { bmp.recycle() }
+                    }
+                },
+                closeBlock = {
+                    ncnnRef?.closeSessionsOnly()
+                    ncnnRef = null
+                },
+                purgeBlock = { ScreenAiNative.nativeMalloptPurge() },
+            )
+        }
+
+        // Step 6: ScreenAI again
         sampleRun(
-            label = "5. ScreenAI (${perfCores}t/${perfCores}p)",
+            label = "6. ScreenAI (${perfCores}t/${perfCores}p)",
             runBlock = {
                 ScreenAiNative.configureEnv(perfCores, perfCores, sharedModel = true, sharedWeightsCache = true, recBatch = 8, enabledScripts = "NONE")
                 ScreenAiNative.nativeInit(modelDir)
@@ -1134,6 +1405,7 @@ object BenchRunner {
 
         val times = ArrayList<Double>(pages.size)
         val perLang = LinkedHashMap<String, MutableList<Double>>()
+        val perLangLine = LinkedHashMap<String, MutableList<Double>>()
         try {
             for ((i, page) in pages.withIndex()) {
                 val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
@@ -1151,6 +1423,9 @@ object BenchRunner {
                 if (page.groundTruth.isNotEmpty()) {
                     perLang.getOrPut(page.lang) { ArrayList() }.add(
                         CerUtils.cer(page.groundTruth, lines.joinToString("")) * 100.0
+                    )
+                    perLangLine.getOrPut(page.lang) { ArrayList() }.add(
+                        CerUtils.lineMatchedCer(page.groundTruth, lines) * 100.0
                     )
                 }
                 onProgress("ML Kit (Latin): ${i + 1}/${pages.size} (${"%.0f".format(Locale.US, ms)} ms)")
@@ -1177,6 +1452,7 @@ object BenchRunner {
             pssAfterCloseOnly = null,
             pssAfterUnload = pssAfterUnload,
             perLangCerPct = perLang.mapValues { it.value.average() },
+            perLangLineCerPct = perLangLine.mapValues { it.value.average() },
         )
     }
 
@@ -1212,6 +1488,7 @@ object BenchRunner {
         val seenDiagLangs = HashSet<String>()
         val times = ArrayList<Double>(pages.size)
         val perLang = LinkedHashMap<String, MutableList<Double>>()
+        val perLangLine = LinkedHashMap<String, MutableList<Double>>()
         try {
             for ((i, page) in pages.withIndex()) {
                 val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
@@ -1229,6 +1506,9 @@ object BenchRunner {
                 if (page.groundTruth.isNotEmpty()) {
                     perLang.getOrPut(page.lang) { ArrayList() }.add(
                         CerUtils.cer(page.groundTruth, parsed.lines.joinToString("")) * 100.0
+                    )
+                    perLangLine.getOrPut(page.lang) { ArrayList() }.add(
+                        CerUtils.lineMatchedCer(page.groundTruth, parsed.lines) * 100.0
                     )
                 }
                 if (page.lang in diagLangs && seenDiagLangs.add(page.lang)) {
@@ -1269,6 +1549,7 @@ object BenchRunner {
             pssAfterCloseOnly = null,
             pssAfterUnload = pssAfterUnload,
             perLangCerPct = perLang.mapValues { it.value.average() },
+            perLangLineCerPct = perLangLine.mapValues { it.value.average() },
         )
     }
 
@@ -1360,6 +1641,7 @@ object BenchRunner {
         manifest: ModelManifest,
         installed: Set<String>,
         paddleReady: Boolean,
+        paddleNcnnReady: Boolean,
         indraReady: Boolean,
         appStartMem: MemSample,
         correctnessTotal: Int,
@@ -1370,17 +1652,24 @@ object BenchRunner {
         jaResults: List<ConfigResult>,
         allowlistCompare: AllowlistCompareResult,
         engines: List<EngineCompareRow>,
+        xnnpackNote: String?,
+        indraDiags: List<IndraPageDiag>,
         lodeDiags: List<LodePageDiag>,
         switchCloseAll: List<EngineSwitchStep>,
         switchKeepMlKit: List<EngineSwitchStep>,
         isolation: IsolationResult,
     ): String = buildString {
-        appendLine("## ScreenAI × ML Kit × Paddle ONNX × IndraOCR × LODE Android Bench Report (Stage 5F)")
+        appendLine("## ScreenAI × Paddle ORT × Paddle NCNN × IndraOCR × ML Kit × LODE Android Bench Report (v4)")
         appendLine("- **Device:** ${device.formatLine()}")
         appendLine("- **CPU topology:** ${device.cpu.formatLine()}")
         appendLine("- **ScreenAI lib:** `$libVer` (`arm64-v8a`), CIPD `${manifest.cipdPackage}` @ `${manifest.cipdVersion}` (`${manifest.cipdInstance}`)")
-        appendLine("- **Installed packs:** `base` (${"%.2f".format(Locale.US, manifest.base.totalBytes / 1048576.0)} MiB) + ${installed.sorted().joinToString(",").ifEmpty { "none" }} | Paddle: ${if (paddleReady) "ready" else "missing"} | IndraOCR: ${if (indraReady) "ready" else "missing"}")
+        appendLine("- **Installed packs:** `base` (${"%.2f".format(Locale.US, manifest.base.totalBytes / 1048576.0)} MiB) + ${installed.sorted().joinToString(",").ifEmpty { "none" }} | Paddle ORT: ${if (paddleReady) "ready" else "missing"} | Paddle NCNN: ${if (paddleNcnnReady) "ready" else "missing"} | IndraOCR: ${if (indraReady) "ready" else "missing"}")
         appendLine("- **App start memory:** ${appStartMem.formatShort()}")
+        appendLine("- **Run order:** ScreenAI (all) -> Paddle ORT (unbatched & batched) -> IndraOCR -> Paddle NCNN (unbatched & 2x parallel) -> ML Kit -> DSM-style -> LODE -> Engine-Switch -> `:ocr` isolation")
+        appendLine("- **ORT/NCNN parity:** Paddle ORT & Paddle NCNN share identical C++ pre/post (`ppocr_common.cpp`, `detMaxSide=960`, `recHeight=48`). ORT runs both unbatched (1 line/run, parity with NCNN) and Lookitan-style batched (narrowest-first, <=16 lines, <=12000 cols). Both Paddle ORT and IndraOCR set `memory.enable_memory_arena_shrinkage = \"cpu:0\"` on every `session.run`.")
+        if (xnnpackNote != null) {
+            appendLine("- **XNNPACK EP note:** $xnnpackNote")
+        }
         if (hasMacHashes) {
             appendLine("- **Correctness (separate pass, $correctnessTotal pages):** `$linuxMatches/$correctnessTotal` byte-identical to `linux-arm64`, `$macMatches/$correctnessTotal` to `mac-arm64`")
         } else {
@@ -1412,7 +1701,26 @@ object BenchRunner {
             )
         }
         appendLine()
-        appendLine("### CER (%) per Language (lower is better)")
+        val stagedEngines = engines.filter { it.stages != null }
+        if (stagedEngines.isNotEmpty()) {
+            appendLine("### Per-Stage Timing Breakdown (Median ms — Inference-Only Headline = Det Inf + Rec Inf)")
+            appendLine("| Engine | **Inf-Only ms** | Total ms | Preprocess | Det Inf | Det Post | Rec Inf | Rec Post |")
+            appendLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+            for (e in stagedEngines) {
+                val st = e.stages!!
+                appendLine(
+                    String.format(
+                        Locale.US,
+                        "| %s | **%.1f** | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f |",
+                        e.engineName, st.infOnlyMs, e.medianPageMs,
+                        st.preMs, st.detInfMs, st.detPostMs, st.recInfMs, st.recPostMs,
+                    )
+                )
+            }
+            appendLine()
+        }
+
+        appendLine("### Reading-Order CER (%) per Language (lower is better)")
         appendLine("| Engine | " + langs.joinToString(" | ") { it.uppercase(Locale.US) } + " |")
         appendLine("| --- | " + langs.joinToString(" | ") { "---:" } + " |")
         for (e in engines) {
@@ -1421,6 +1729,26 @@ object BenchRunner {
                 if (v == null || v.isNaN()) "-" else String.format(Locale.US, "%.2f%%", v)
             }
             appendLine("| ${e.engineName} | " + cells.joinToString(" | ") + " |")
+        }
+        appendLine()
+        appendLine("### Line-Matched CER (%) per Language (order-independent, lower is better)")
+        appendLine("| Engine | " + langs.joinToString(" | ") { it.uppercase(Locale.US) } + " |")
+        appendLine("| --- | " + langs.joinToString(" | ") { "---:" } + " |")
+        for (e in engines) {
+            val cells = langs.map { l ->
+                val v = e.perLangLineCerPct[l]
+                if (v == null || v.isNaN()) "-" else String.format(Locale.US, "%.2f%%", v)
+            }
+            appendLine("| ${e.engineName} | " + cells.joinToString(" | ") + " |")
+        }
+        if (indraDiags.isNotEmpty()) {
+            appendLine()
+            appendLine("### IndraOCR Adaptive Re-read Diagnostics (3t pass)")
+            appendLine("| Lang | Page | Adaptive Fired | Det Side (px) | Lines |")
+            appendLine("| --- | --- | --- | ---: | ---: |")
+            for (d in indraDiags) {
+                appendLine("| ${d.lang.uppercase(Locale.US)} | `${d.file}` | ${if (d.adaptiveFired) "YES" else "no"} | ${d.adaptiveSide} | ${d.lineCount} |")
+            }
         }
         if (lodeDiags.isNotEmpty()) {
             appendLine()
@@ -1458,7 +1786,7 @@ object BenchRunner {
 
         if (switchCloseAll.isNotEmpty()) {
             appendLine()
-            appendLine("### Engine-Switch Test (ScreenAI -> ML Kit -> Paddle -> Indra -> ScreenAI, 2 euro pages each)")
+            appendLine("### Engine-Switch Test (ScreenAI -> ML Kit -> Paddle ORT -> Indra -> Paddle NCNN -> ScreenAI, 2 euro pages each)")
             appendLine("#### Variant 1: Close & Purge Every Engine on Switch")
             appendLine("| Step | Before Load | Peak (50 ms) | After Close | After Purge |")
             appendLine("| --- | ---: | ---: | ---: | ---: |")

@@ -64,11 +64,19 @@ internal object LodeResponseParser {
                 i++
                 continue
             }
-            i++
+            val lineEntry = parsed[i++]
+            var emitted = false
+            if (!lineEntry.text.isNullOrEmpty() && lineEntry.text !in blockedTexts) {
+                out.add(lineEntry.text)
+                emitted = true
+            }
+            // Per line group, emit ONLY the line-level entry (first valid entry in the group)
+            // and drop the per-word entries that follow it.
             while (i < parsed.size && parsed[i].dir != DIR_LINE && parsed[i].dir != DIR_LINE_ALT) {
                 val e = parsed[i++]
-                if ((e.dir == DIR_CHAR || e.dir == DIR_CHAR_ALT) && !e.text.isNullOrEmpty() && e.text !in blockedTexts) {
+                if (!emitted && (e.dir == DIR_CHAR || e.dir == DIR_CHAR_ALT) && !e.text.isNullOrEmpty() && e.text !in blockedTexts) {
                     out.add(e.text)
+                    emitted = true
                 }
             }
         }

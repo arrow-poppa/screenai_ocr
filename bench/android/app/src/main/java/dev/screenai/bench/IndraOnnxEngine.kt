@@ -19,13 +19,8 @@ import kotlin.math.roundToInt
 
 /**
  * IndraOCR engine (LineNet `det.onnx` + base-group `rec.onnx` reading Latin, Cyrillic, and Greek).
- * Follows Lookitan's `indra.rs`:
- *  - LineNet: long side 1024, padded to multiple of 32, stride-2 core/up/down output, 4-connected
- *    cores >= 2 px grown by 0.15h at each end, adaptive re-read up to 2048 px if >= 8 lines have
- *    median height < 9 px (target 12 px).
- *  - Base recognizer: 3-line window (height 96 = 32 * 3), padding 0.3h horizontally and 1.6h
- *    vertically (0.2h per line in the 3-line window), grey ink map, right-padded to multiple of 8,
- *    greedy CTC with meta.json vocab, NFC composition, mean confidence >= 0.5, width-sorted batch 16.
+ * Enables ORT CPU arena shrinkage (`memory.enable_memory_arena_shrinkage = "cpu:0"`) on every run.
+ * Reports 5-stage timings plus whether adaptive re-read fired and at what side.
  */
 class IndraOnnxEngine(
     private val context: Context,
@@ -38,9 +33,19 @@ class IndraOnnxEngine(
     private var recInputImageName: String = "input"
     private var recInputWidthsName: String = "widths"
     private var tokens: List<String> = emptyList()
+    private var runOptions: OrtSession.RunOptions? = null
 
     private data class DetBox(val x0: Float, val y0: Float, val x1: Float, val y1: Float)
     private data class PreparedLine(val ink: ByteArray, val width: Int, val height: Int)
+    private class StageAcc {
+        var preMs = 0.0
+        var detInfMs = 0.0
+        var detPostMs = 0.0
+        var recInfMs = 0.0
+        var recPostMs = 0.0
+        var adaptiveFired = false
+        var adaptiveSide = DET_LONG_SIDE
+    }
 
     private fun makeSessionOptions(): OrtSession.SessionOptions =
         OrtSession.SessionOptions().apply {
@@ -49,7 +54,14 @@ class IndraOnnxEngine(
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
         }
 
+    private fun ensureRunOptions(): OrtSession.RunOptions {
+        return runOptions ?: OrtSession.RunOptions().apply {
+            addConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0")
+        }.also { runOptions = it }
+    }
+
     fun init() {
+        ensureRunOptions()
         if (detSession != null && recSession != null) return
         val detFile = IndraModelDownloader.fileFor(context, "det.onnx")
         val recFile = IndraModelDownloader.fileFor(context, "rec.onnx")
@@ -80,11 +92,18 @@ class IndraOnnxEngine(
         recInputWidthsName = recInputs[1]
     }
 
-    fun recognize(bitmap: Bitmap): List<String> {
+    fun recognizeTimed(bitmap: Bitmap): StageTimedResult {
         init()
-        val boxes = detectBoxes(bitmap)
-        if (boxes.isEmpty()) return emptyList()
+        val acc = StageAcc()
+        val boxes = detectBoxes(bitmap, acc)
+        if (boxes.isEmpty()) {
+            return StageTimedResult(
+                emptyList(), acc.preMs, acc.detInfMs, acc.detPostMs, acc.recInfMs, acc.recPostMs,
+                acc.adaptiveFired, acc.adaptiveSide,
+            )
+        }
 
+        val tCrop0 = System.nanoTime()
         val w = bitmap.width
         val h = bitmap.height
         val prepared = ArrayList<PreparedLine>(boxes.size)
@@ -99,28 +118,37 @@ class IndraOnnxEngine(
             bitmap.getPixels(pixels, 0, cw, ix0, iy0, cw, ch)
             prepared.add(prepareCrop(pixels, cw, ch))
         }
-
         val order = prepared.indices.sortedBy { prepared[it].width }
+        acc.preMs += (System.nanoTime() - tCrop0) / 1e6
+
         val results = arrayOfNulls<String>(prepared.size)
         var pos = 0
         while (pos < order.size) {
             val end = min(pos + BATCH, order.size)
             val chunkIdx = order.subList(pos, end)
             val batch = chunkIdx.map { prepared[it] }
-            val decoded = runRecBatch(batch)
+            val decoded = runRecBatch(batch, acc)
             for (k in chunkIdx.indices) {
                 results[chunkIdx[k]] = decoded[k]
             }
             pos = end
         }
-        return results.mapNotNull { it?.takeIf { s -> s.isNotEmpty() } }
+        val lines = results.mapNotNull { it?.takeIf { s -> s.isNotEmpty() } }
+        return StageTimedResult(
+            lines, acc.preMs, acc.detInfMs, acc.detPostMs, acc.recInfMs, acc.recPostMs,
+            acc.adaptiveFired, acc.adaptiveSide,
+        )
     }
+
+    fun recognize(bitmap: Bitmap): List<String> = recognizeTimed(bitmap).lines
 
     fun closeSessionsOnly() {
         recSession?.close()
         recSession = null
         detSession?.close()
         detSession = null
+        runOptions?.close()
+        runOptions = null
     }
 
     fun closeAndPurge(): Int {
@@ -146,39 +174,49 @@ class IndraOnnxEngine(
         return grey
     }
 
-    private fun detectBoxes(bitmap: Bitmap): List<DetBox> {
+    private fun detectBoxes(bitmap: Bitmap, acc: StageAcc): List<DetBox> {
         val w = bitmap.width
         val h = bitmap.height
         if (w < 8 || h < 8) return emptyList()
+        val tGrey = System.nanoTime()
         val pageGrey = toGreyArray(bitmap)
+        acc.preMs += (System.nanoTime() - tGrey) / 1e6
 
-        var (lines, scale) = detectAt(pageGrey, w, h, DET_LONG_SIDE)
+        var (lines, scale) = detectAt(pageGrey, w, h, DET_LONG_SIDE, acc)
         if (lines.size >= 8) {
             val medH = median(lines.map { it.y1 - it.y0 })
             if (medH < ADAPTIVE_MIN_H) {
                 val targetSide = min(ADAPTIVE_MAX_SIDE, DET_LONG_SIDE.toFloat() * ADAPTIVE_TARGET_H / max(1f, medH))
                 val side = (targetSide.toInt() / DET_MULTIPLE) * DET_MULTIPLE
                 if (side > DET_LONG_SIDE) {
-                    val res = detectAt(pageGrey, w, h, side)
+                    acc.adaptiveFired = true
+                    acc.adaptiveSide = side
+                    val res = detectAt(pageGrey, w, h, side, acc)
                     lines = res.first
                     scale = res.second
                 }
             }
         }
 
+        val tPost = System.nanoTime()
         val wf = w.toFloat()
         val hf = h.toFloat()
-        return lines.mapNotNull { b ->
+        val mapped = lines.mapNotNull { b ->
             val x0 = (b.x0 / scale).coerceIn(0f, wf)
             val y0 = (b.y0 / scale).coerceIn(0f, hf)
             val x1 = (b.x1 / scale).coerceIn(0f, wf)
             val y1 = (b.y1 / scale).coerceIn(0f, hf)
             if (x1 - x0 >= 1f && y1 - y0 >= 1f) DetBox(x0, y0, x1, y1) else null
         }.sortedWith(compareBy<DetBox> { it.y0 }.thenBy { it.x0 })
+        acc.detPostMs += (System.nanoTime() - tPost) / 1e6
+        return mapped
     }
 
-    private fun detectAt(pageGrey: ByteArray, w: Int, h: Int, longSide: Int): Pair<List<DetBox>, Float> {
+    private fun detectAt(pageGrey: ByteArray, w: Int, h: Int, longSide: Int, acc: StageAcc): Pair<List<DetBox>, Float> {
         val session = detSession ?: return emptyList<DetBox>() to 1f
+        val opts = ensureRunOptions()
+
+        val tPre = System.nanoTime()
         val scale = longSide.toFloat() / max(w, h).toFloat()
         val nw = (w * scale).roundToInt().coerceAtLeast(1)
         val nh = (h * scale).roundToInt().coerceAtLeast(1)
@@ -195,12 +233,14 @@ class IndraOnnxEngine(
                 arr[dstOff + x] = 1f - (resized[srcOff + x].toInt() and 0xFF) / 255f
             }
         }
+        acc.preMs += (System.nanoTime() - tPre) / 1e6
 
+        val tInf = System.nanoTime()
         val out: FloatArray
         val oh: Int
         val ow: Int
         OnnxTensor.createTensor(env, inputBuf, longArrayOf(1L, 1L, ph.toLong(), pw.toLong())).use { tensor ->
-            session.run(mapOf(detInputName to tensor)).use { res ->
+            session.run(mapOf(detInputName to tensor), opts).use { res ->
                 val t = res[0] as OnnxTensor
                 val shape = t.info.shape
                 oh = shape[2].toInt()
@@ -210,7 +250,12 @@ class IndraOnnxEngine(
                 fb.get(out)
             }
         }
-        return decodeLines(out, oh, ow) to scale
+        acc.detInfMs += (System.nanoTime() - tInf) / 1e6
+
+        val tPost = System.nanoTime()
+        val decoded = decodeLines(out, oh, ow)
+        acc.detPostMs += (System.nanoTime() - tPost) / 1e6
+        return decoded to scale
     }
 
     private fun decodeLines(out: FloatArray, h: Int, w: Int): List<DetBox> {
@@ -311,8 +356,11 @@ class IndraOnnxEngine(
         return PreparedLine(ink, targetW, targetH)
     }
 
-    private fun runRecBatch(batch: List<PreparedLine>): List<String> {
+    private fun runRecBatch(batch: List<PreparedLine>, acc: StageAcc): List<String> {
         val session = recSession ?: return List(batch.size) { "" }
+        val opts = ensureRunOptions()
+
+        val tPre = System.nanoTime()
         val height = LINE_HEIGHT * BASE_WINDOW
         val widest = batch.maxOfOrNull { it.width } ?: WIDTH_MULTIPLE
         val paddedW = ((widest + WIDTH_MULTIPLE - 1) / WIDTH_MULTIPLE) * WIDTH_MULTIPLE
@@ -333,58 +381,67 @@ class IndraOnnxEngine(
             }
             widthsArr[k] = p.width.toLong()
         }
+        acc.preMs += (System.nanoTime() - tPre) / 1e6
 
         val inputs = linkedMapOf<String, OnnxTensor>()
         try {
+            val tInf = System.nanoTime()
             inputs[recInputImageName] = OnnxTensor.createTensor(
                 env, dataBuf, longArrayOf(batch.size.toLong(), 1L, height.toLong(), paddedW.toLong())
             )
             inputs[recInputWidthsName] = OnnxTensor.createTensor(
                 env, LongBuffer.wrap(widthsArr), longArrayOf(batch.size.toLong())
             )
-            session.run(inputs).use { res ->
+            val steps: Int
+            val ids: LongArray
+            val conf: FloatArray
+            val lengths: LongArray
+            session.run(inputs, opts).use { res ->
                 val idsTensor = res.get("ids").get() as OnnxTensor
                 val confTensor = res.get("conf").get() as OnnxTensor
                 val lenTensor = res.get("lengths").get() as OnnxTensor
 
-                val steps = idsTensor.info.shape[1].toInt()
+                steps = idsTensor.info.shape[1].toInt()
                 val idsBuf = idsTensor.longBuffer
-                val ids = LongArray(idsBuf.remaining()).also { idsBuf.get(it) }
+                ids = LongArray(idsBuf.remaining()).also { idsBuf.get(it) }
                 val confBuf = confTensor.floatBuffer
-                val conf = FloatArray(confBuf.remaining()).also { confBuf.get(it) }
+                conf = FloatArray(confBuf.remaining()).also { confBuf.get(it) }
                 val lenBuf = lenTensor.longBuffer
-                val lengths = LongArray(lenBuf.remaining()).also { lenBuf.get(it) }
-
-                val out = ArrayList<String>(batch.size)
-                for (k in batch.indices) {
-                    val valid = lengths.getOrElse(k) { steps.toLong() }.toInt().coerceIn(0, steps)
-                    var prev = 0L
-                    var sum = 0f
-                    var read = 0
-                    val sb = StringBuilder()
-                    val rowOff = k * steps
-                    for (t in 0 until valid) {
-                        val id = ids[rowOff + t]
-                        val c = conf[rowOff + t]
-                        if (id != 0L && id != prev) {
-                            val idx = (id - 1L).toInt()
-                            if (idx in tokens.indices) {
-                                sb.append(tokens[idx])
-                                sum += c
-                                read++
-                            }
-                        }
-                        prev = id
-                    }
-                    val mean = if (read > 0) sum / read.toFloat() else 0f
-                    if (read == 0 || mean < MIN_CONFIDENCE) {
-                        out.add("")
-                    } else {
-                        out.add(Normalizer.normalize(sb.toString(), Normalizer.Form.NFC).trim())
-                    }
-                }
-                return out
+                lengths = LongArray(lenBuf.remaining()).also { lenBuf.get(it) }
             }
+            acc.recInfMs += (System.nanoTime() - tInf) / 1e6
+
+            val tPost = System.nanoTime()
+            val out = ArrayList<String>(batch.size)
+            for (k in batch.indices) {
+                val valid = lengths.getOrElse(k) { steps.toLong() }.toInt().coerceIn(0, steps)
+                var prev = 0L
+                var sum = 0f
+                var read = 0
+                val sb = StringBuilder()
+                val rowOff = k * steps
+                for (t in 0 until valid) {
+                    val id = ids[rowOff + t]
+                    val c = conf[rowOff + t]
+                    if (id != 0L && id != prev) {
+                        val idx = (id - 1L).toInt()
+                        if (idx in tokens.indices) {
+                            sb.append(tokens[idx])
+                            sum += c
+                            read++
+                        }
+                    }
+                    prev = id
+                }
+                val mean = if (read > 0) sum / read.toFloat() else 0f
+                if (read == 0 || mean < MIN_CONFIDENCE) {
+                    out.add("")
+                } else {
+                    out.add(Normalizer.normalize(sb.toString(), Normalizer.Form.NFC).trim())
+                }
+            }
+            acc.recPostMs += (System.nanoTime() - tPost) / 1e6
+            return out
         } finally {
             inputs.values.forEach { it.close() }
         }

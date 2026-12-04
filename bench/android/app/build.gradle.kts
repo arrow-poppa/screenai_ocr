@@ -22,7 +22,8 @@ android {
 
         externalNativeBuild {
             cmake {
-                arguments += listOf("-DANDROID_STL=c++_static")
+                val ncnnDir = (project.findProperty("ncnnDir") as String?) ?: ""
+                arguments += listOf("-DANDROID_STL=c++_static", "-DNCNN_DIR=$ncnnDir")
             }
         }
     }

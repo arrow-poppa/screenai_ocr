@@ -23,6 +23,7 @@
 /bench/android/**/build/
 /bench/android/app/src/main/jniLibs/
 /bench/android/app/src/main/assets/
+/bench/android/app/src/main/java/dev/screenai/bench/PaddleNcnnPins.kt
 
 # third_party: only the vendored Eigen subset, stb and the generated VisualAnnotation bindings; TensorFlow Lite,
 # XNNPACK and their builds are fetched/built locally (see README.md)

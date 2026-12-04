@@ -38,6 +38,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnDownloadAll: Button
     private lateinit var btnDeleteAll: Button
     private lateinit var btnDownloadPaddle: Button
+    private lateinit var btnDownloadPaddleNcnn: Button
     private lateinit var btnDownloadIndra: Button
     private lateinit var btnRunAll: Button
     private lateinit var btnCopy: Button
@@ -68,6 +69,7 @@ class MainActivity : AppCompatActivity() {
         btnDownloadAll = findViewById(R.id.btnDownloadAll)
         btnDeleteAll = findViewById(R.id.btnDeleteAll)
         btnDownloadPaddle = findViewById(R.id.btnDownloadPaddle)
+        btnDownloadPaddleNcnn = findViewById(R.id.btnDownloadPaddleNcnn)
         btnDownloadIndra = findViewById(R.id.btnDownloadIndra)
         btnRunAll = findViewById(R.id.btnRunAll)
         btnCopy = findViewById(R.id.btnCopy)
@@ -90,6 +92,7 @@ class MainActivity : AppCompatActivity() {
         }
         btnDeleteAll.setOnClickListener { deleteAllModels() }
         btnDownloadPaddle.setOnClickListener { downloadPaddleModels() }
+        btnDownloadPaddleNcnn.setOnClickListener { downloadPaddleNcnnModels() }
         btnDownloadIndra.setOnClickListener { confirmAndDownloadIndraModels() }
         btnRunAll.setOnClickListener { runAllBenchmarks() }
         btnCopy.setOnClickListener { copyResults() }
@@ -159,6 +162,7 @@ class MainActivity : AppCompatActivity() {
         btnDownloadAll.isEnabled = !isBusy
         btnDeleteAll.isEnabled = !isBusy
         btnDownloadPaddle.isEnabled = !isBusy
+        btnDownloadPaddleNcnn.isEnabled = !isBusy
         btnDownloadIndra.isEnabled = !isBusy
         btnRunAll.isEnabled = !isBusy
         btnImportLode.isEnabled = !isBusy
@@ -170,9 +174,10 @@ class MainActivity : AppCompatActivity() {
         val baseOk = CipdRangeDownloader.isBasePresent(this)
         val installed = CipdRangeDownloader.installedScripts(this)
         val paddleReady = PaddleModelDownloader.areModelsPresent(this)
+        val paddleNcnnReady = PaddleNcnnDownloader.areModelsPresent(this)
         val indraReady = IndraModelDownloader.areModelsPresent(this)
         val lodeReady = LodeBenchEngine(this).isInstalled()
-        tvStatus.text = "ScreenAI: base=${if (baseOk) "OK" else "missing"}, packs=${installed.size} | Paddle: ${if (paddleReady) "OK" else "missing"} | Indra: ${if (indraReady) "OK" else "missing"} | LODE: ${if (lodeReady) "OK" else "not imported"}"
+        tvStatus.text = "ScreenAI: base=${if (baseOk) "OK" else "missing"}, packs=${installed.size} | ORT: ${if (paddleReady) "OK" else "missing"} | NCNN: ${if (paddleNcnnReady) "OK" else "missing"} | Indra: ${if (indraReady) "OK" else "missing"} | LODE: ${if (lodeReady) "OK" else "not imported"}"
     }
 
     private fun confirmAndDownloadIndraModels() {
@@ -211,6 +216,31 @@ class MainActivity : AppCompatActivity() {
                 setBusy(false, msg)
             } catch (t: Throwable) {
                 setBusy(false, "Indra download failed: ${t.message}")
+            }
+        }
+    }
+
+    private fun downloadPaddleNcnnModels() {
+        if (busy) return
+        setBusy(true, "Downloading Paddle NCNN models from ocr-models-v1 (SHA-256 verified)...")
+        uiScope.launch {
+            try {
+                val summary = withContext(Dispatchers.IO) {
+                    PaddleNcnnDownloader.downloadAll(this@MainActivity) { msg ->
+                        runOnUiThread { tvStatus.text = msg }
+                    }
+                }
+                val msg = String.format(
+                    Locale.US,
+                    "Paddle NCNN ready: %d packs / %d files (%.2f MiB) verified in %d ms.",
+                    summary.componentCount,
+                    summary.fileCount,
+                    summary.totalBytes / 1048576.0,
+                    summary.elapsedMs,
+                )
+                setBusy(false, msg)
+            } catch (t: Throwable) {
+                setBusy(false, "Paddle NCNN download failed: ${t.message}")
             }
         }
     }
@@ -281,6 +311,7 @@ class MainActivity : AppCompatActivity() {
         ScreenAiNative.nativeMalloptPurge()
         CipdRangeDownloader.deleteAllModels(this)
         PaddleModelDownloader.deleteModels(this)
+        PaddleNcnnDownloader.deleteModels(this)
         IndraModelDownloader.deleteModels(this)
         LodeBenchEngine(this).deleteModels()
         buildScriptCheckboxes()

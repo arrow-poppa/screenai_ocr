@@ -112,34 +112,43 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:text="@string/btn_download_paddle"
-            android:textSize="10sp" />
+            android:textSize="9sp" />
+
+        <Button
+            android:id="@+id/btnDownloadPaddleNcnn"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="3dp"
+            android:layout_weight="1"
+            android:text="@string/btn_download_paddle_ncnn"
+            android:textSize="9sp" />
 
         <Button
             android:id="@+id/btnDownloadIndra"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
+            android:layout_marginStart="3dp"
             android:layout_weight="1"
             android:text="@string/btn_download_indra"
-            android:textSize="10sp" />
+            android:textSize="9sp" />
 
         <Button
             android:id="@+id/btnImportLode"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
+            android:layout_marginStart="3dp"
             android:layout_weight="1"
             android:text="@string/btn_import_lode"
-            android:textSize="10sp" />
+            android:textSize="9sp" />
 
         <Button
             android:id="@+id/btnGalleryCompare"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
+            android:layout_marginStart="3dp"
             android:layout_weight="1"
             android:text="@string/btn_gallery_compare"
-            android:textSize="10sp" />
+            android:textSize="9sp" />
     </LinearLayout>
 
     <EditText
