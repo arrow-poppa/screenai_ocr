@@ -2,8 +2,13 @@
 package dev.screenai.bench
 
 /**
- * Per-page OCR result with 5-stage timing breakdown (milliseconds).
- * Inference-only headline time = detInfMs + recInfMs.
+ * Per-page OCR result with unified stage timing breakdown (milliseconds):
+ * - preMs: crop, resize, normalize, plus building input tensor / ncnn::Mat (including input copy).
+ * - detInfMs: det session.run / ex.extract ONLY.
+ * - detPostMs: det output copy + DB postprocess.
+ * - recInfMs: rec session.run / ex.extract ONLY.
+ * - recPostMs: recPostCopyMs + recPostDecodeMs.
+ * Headline metrics: totalMs and computeMs (= detInfMs + detPostMs + recInfMs + recPostMs).
  */
 data class StageTimedResult(
     val lines: List<String>,
@@ -12,12 +17,17 @@ data class StageTimedResult(
     val detPostMs: Double,
     val recInfMs: Double,
     val recPostMs: Double,
+    val recPostCopyMs: Double = 0.0,
+    val recPostDecodeMs: Double = 0.0,
+    val recClasses: Int = 0,
+    val recStepsMean: Double = 0.0,
+    val recStepsMax: Int = 0,
     val adaptiveFired: Boolean = false,
     val adaptiveSide: Int = 0,
     val warning: String? = null,
 ) {
-    val infOnlyMs: Double get() = detInfMs + recInfMs
-    val totalMs: Double get() = preMs + detInfMs + detPostMs + recInfMs + recPostMs
+    val computeMs: Double get() = detInfMs + detPostMs + recInfMs + recPostMs
+    val totalMs: Double get() = preMs + computeMs
 }
 
 /**
@@ -76,10 +86,17 @@ object PpocrNative {
     ): String
 
     @JvmStatic
+    external fun nativeNcnnSetPowersave(powersave: Int)
+
+    @JvmStatic
+    external fun nativeNcnnGetBigCpuCount(): Int
+
+    @JvmStatic
     external fun nativeNcnnLoad(
         paramPath: String,
         binPath: String,
         numThreads: Int,
+        openmpBlocktime: Int,
     ): Long
 
     @JvmStatic
@@ -104,6 +121,7 @@ object PpocrNative {
         dict: Array<String>,
         parallelExtractors: Int,
         stageMs: DoubleArray,
+        recStats: IntArray,
         mismatchOut: Array<String?>,
     ): Array<String>
 }

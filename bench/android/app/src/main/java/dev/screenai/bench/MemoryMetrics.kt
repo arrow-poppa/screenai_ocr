@@ -35,6 +35,17 @@ data class CpuTopology(
     val usedFreqFallback: Boolean,
     val capacityRuleCount: Int?,
 ) {
+    /** 0-based CPU indices whose cpu_capacity >= 85% of max capacity (empty if cpu_capacity unreadable). */
+    fun bigCoreIndices(): List<Int> {
+        val validCaps = capacityPerCore.filterNotNull().filter { it > 0L }
+        if (validCaps.isEmpty()) return emptyList()
+        val maxCap = validCaps.max()
+        val thresh = (maxCap * 85L) / 100L
+        return capacityPerCore.mapIndexedNotNull { idx, cap ->
+            if (cap != null && cap >= thresh) idx else null
+        }
+    }
+
     fun formatLine(): String {
         val perCore = (0 until totalCores).joinToString(", ") { i ->
             val f = maxFreqKhzPerCore.getOrNull(i)?.takeIf { it > 0L }?.let { "${it / 1000L}MHz" } ?: "?"

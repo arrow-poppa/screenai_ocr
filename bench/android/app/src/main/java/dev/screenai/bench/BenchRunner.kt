@@ -75,7 +75,13 @@ data class StageBreakdown(
     val detPostMs: Double,
     val recInfMs: Double,
     val recPostMs: Double,
-    val infOnlyMs: Double,
+    val recPostCopyMs: Double,
+    val recPostDecodeMs: Double,
+    val computeMs: Double,
+    val medianLines: Double = 0.0,
+    val recClasses: Int = 0,
+    val recStepsMean: Double = 0.0,
+    val recStepsMax: Int = 0,
 )
 
 data class IndraPageDiag(
@@ -279,11 +285,11 @@ object BenchRunner {
         }
 
         fun formatEngineChunk(e: EngineCompareRow): String {
-            val infPart = e.stages?.let {
+            val stPart = e.stages?.let {
                 String.format(
                     Locale.US,
-                    " | inf=%.1f ms (pre=%.1f det=%.1f+%.1f rec=%.1f+%.1f)",
-                    it.infOnlyMs, it.preMs, it.detInfMs, it.detPostMs, it.recInfMs, it.recPostMs,
+                    " | compute=%.1f ms (pre=%.1f det=%.1f+%.1f rec=%.1f+[copy=%.1f+dec=%.1f])",
+                    it.computeMs, it.preMs, it.detInfMs, it.detPostMs, it.recInfMs, it.recPostCopyMs, it.recPostDecodeMs,
                 )
             } ?: ""
             val meanCer = e.perLangCerPct.values.filter { !it.isNaN() }.takeIf { it.isNotEmpty() }?.average()
@@ -293,11 +299,29 @@ object BenchRunner {
             } else ""
             return String.format(
                 Locale.US,
-                "- **%s** (%s): init=%.0f ms, 1st=%.0f ms, med=%.0f ms%s | PSS start=%.1f peak=%.1f (nat=%.1f) unload=%.1f MB%s\n",
+                "- **%s** (%s): init=%.0f ms, 1st=%.0f ms, **total=%.0f ms**%s | PSS start=%.1f peak=%.1f (nat=%.1f) unload=%.1f MB%s\n",
                 e.engineName, e.threadsLabel, e.initMs, e.firstPageMs, e.medianPageMs,
-                infPart, e.pssStart.pssMb(), e.pssPeak.pssMb(), e.pssPeak.nativeHeapMb(), e.pssAfterUnload.pssMb(), cerPart,
+                stPart, e.pssStart.pssMb(), e.pssPeak.pssMb(), e.pssPeak.nativeHeapMb(), e.pssAfterUnload.pssMb(), cerPart,
             )
         }
+
+        // =========================================================================
+        // 0. Runtime A/B (v4.2) — fair, tuned Paddle ORT vs Paddle NCNN (2 reversed rounds)
+        // =========================================================================
+        val abSuite = if (BenchSection.RUNTIME_AB in enabledSections && (paddleReady || paddleNcnnReady)) {
+            RuntimeAbRunner.runSuite(
+                context = context,
+                device = device,
+                euroAll = euroAll,
+                paddleReady = paddleReady,
+                paddleNcnnReady = paddleNcnnReady,
+                warningsOut = ncnnWarnings,
+                runGuarded = { stepId, section, engine, threads, fmt, blk ->
+                    runGuardedStep(stepId, section, engine, threads, fmt, blk)
+                },
+                onProgress = onProgress,
+            )
+        } else null
 
         // =========================================================================
         // 1. ALL ScreenAI measurements FIRST (before ML Kit / Paddle / LODE touch process RAM)
@@ -639,6 +663,7 @@ object BenchRunner {
             crashedSteps = ckpt.crashedSteps,
             failedSteps = failedSteps,
             ncnnWarnings = ncnnWarnings,
+            abSuite = abSuite,
         )
 
         val finalReport = if (resume) {
@@ -963,7 +988,13 @@ object BenchRunner {
         val detPostTimes = ArrayList<Double>(pages.size)
         val recInfTimes = ArrayList<Double>(pages.size)
         val recPostTimes = ArrayList<Double>(pages.size)
-        val infOnlyTimes = ArrayList<Double>(pages.size)
+        val recPostCopyTimes = ArrayList<Double>(pages.size)
+        val recPostDecTimes = ArrayList<Double>(pages.size)
+        val computeTimes = ArrayList<Double>(pages.size)
+        val lineCounts = ArrayList<Double>(pages.size)
+        val stepsMeans = ArrayList<Double>(pages.size)
+        var recClassesMax = 0
+        var recStepsMax = 0
         val perLang = LinkedHashMap<String, MutableList<Double>>()
         val perLangLine = LinkedHashMap<String, MutableList<Double>>()
         try {
@@ -983,7 +1014,22 @@ object BenchRunner {
                 detPostTimes.add(res.detPostMs)
                 recInfTimes.add(res.recInfMs)
                 recPostTimes.add(res.recPostMs)
-                infOnlyTimes.add(res.infOnlyMs)
+                recPostCopyTimes.add(res.recPostCopyMs)
+                recPostDecTimes.add(res.recPostDecodeMs)
+                computeTimes.add(res.computeMs)
+                lineCounts.add(res.lines.size.toDouble())
+                stepsMeans.add(res.recStepsMean)
+                if (res.recClasses > recClassesMax) recClassesMax = res.recClasses
+                if (res.recStepsMax > recStepsMax) recStepsMax = res.recStepsMax
+                Log.i(
+                    STEP_TAG,
+                    String.format(
+                        Locale.US,
+                        "%s [%s]: tot=%.1f cmp=%.1f lines=%d cls=%d stepsMean=%.1f stepsMax=%d (recCopy=%.1f recDec=%.1f)",
+                        label, page.file, ms, res.computeMs, res.lines.size, res.recClasses, res.recStepsMean, res.recStepsMax,
+                        res.recPostCopyMs, res.recPostDecodeMs,
+                    )
+                )
                 if (res.warning != null) {
                     warningsOut?.add("$label [${page.file}]: ${res.warning}")
                 }
@@ -999,7 +1045,7 @@ object BenchRunner {
                         CerUtils.lineMatchedCer(page.groundTruth, res.lines) * 100.0
                     )
                 }
-                onProgress("$label: ${i + 1}/${pages.size} (inf ${"%.0f".format(Locale.US, res.infOnlyMs)} / tot ${"%.0f".format(Locale.US, ms)} ms)")
+                onProgress("$label: ${i + 1}/${pages.size} (tot ${"%.0f".format(Locale.US, ms)} / cmp ${"%.0f".format(Locale.US, res.computeMs)} ms)")
             }
         } finally {
             sampler.cancel()
@@ -1036,7 +1082,13 @@ object BenchRunner {
                 detPostMs = medianOf(detPostTimes),
                 recInfMs = medianOf(recInfTimes),
                 recPostMs = medianOf(recPostTimes),
-                infOnlyMs = medianOf(infOnlyTimes),
+                recPostCopyMs = medianOf(recPostCopyTimes),
+                recPostDecodeMs = medianOf(recPostDecTimes),
+                computeMs = medianOf(computeTimes),
+                medianLines = medianOf(lineCounts),
+                recClasses = recClassesMax,
+                recStepsMean = medianOf(stepsMeans),
+                recStepsMax = recStepsMax,
             ),
         )
     }
@@ -1078,7 +1130,13 @@ object BenchRunner {
         val detPostTimes = ArrayList<Double>(pages.size)
         val recInfTimes = ArrayList<Double>(pages.size)
         val recPostTimes = ArrayList<Double>(pages.size)
-        val infOnlyTimes = ArrayList<Double>(pages.size)
+        val recPostCopyTimes = ArrayList<Double>(pages.size)
+        val recPostDecTimes = ArrayList<Double>(pages.size)
+        val computeTimes = ArrayList<Double>(pages.size)
+        val lineCounts = ArrayList<Double>(pages.size)
+        val stepsMeans = ArrayList<Double>(pages.size)
+        var recClassesMax = 0
+        var recStepsMax = 0
         val perLang = LinkedHashMap<String, MutableList<Double>>()
         val perLangLine = LinkedHashMap<String, MutableList<Double>>()
         try {
@@ -1098,7 +1156,22 @@ object BenchRunner {
                 detPostTimes.add(res.detPostMs)
                 recInfTimes.add(res.recInfMs)
                 recPostTimes.add(res.recPostMs)
-                infOnlyTimes.add(res.infOnlyMs)
+                recPostCopyTimes.add(res.recPostCopyMs)
+                recPostDecTimes.add(res.recPostDecodeMs)
+                computeTimes.add(res.computeMs)
+                lineCounts.add(res.lines.size.toDouble())
+                stepsMeans.add(res.recStepsMean)
+                if (res.recClasses > recClassesMax) recClassesMax = res.recClasses
+                if (res.recStepsMax > recStepsMax) recStepsMax = res.recStepsMax
+                Log.i(
+                    STEP_TAG,
+                    String.format(
+                        Locale.US,
+                        "%s [%s]: tot=%.1f cmp=%.1f lines=%d cls=%d stepsMean=%.1f stepsMax=%d (recCopy=%.1f recDec=%.1f)",
+                        label, page.file, ms, res.computeMs, res.lines.size, res.recClasses, res.recStepsMean, res.recStepsMax,
+                        res.recPostCopyMs, res.recPostDecodeMs,
+                    )
+                )
                 if (res.warning != null) {
                     warningsOut?.add("$label [${page.file}]: ${res.warning}")
                 }
@@ -1114,7 +1187,7 @@ object BenchRunner {
                         CerUtils.lineMatchedCer(page.groundTruth, res.lines) * 100.0
                     )
                 }
-                onProgress("$label: ${i + 1}/${pages.size} (inf ${"%.0f".format(Locale.US, res.infOnlyMs)} / tot ${"%.0f".format(Locale.US, ms)} ms)")
+                onProgress("$label: ${i + 1}/${pages.size} (tot ${"%.0f".format(Locale.US, ms)} / cmp ${"%.0f".format(Locale.US, res.computeMs)} ms)")
             }
         } finally {
             sampler.cancel()
@@ -1156,7 +1229,13 @@ object BenchRunner {
                 detPostMs = medianOf(detPostTimes),
                 recInfMs = medianOf(recInfTimes),
                 recPostMs = medianOf(recPostTimes),
-                infOnlyMs = medianOf(infOnlyTimes),
+                recPostCopyMs = medianOf(recPostCopyTimes),
+                recPostDecodeMs = medianOf(recPostDecTimes),
+                computeMs = medianOf(computeTimes),
+                medianLines = medianOf(lineCounts),
+                recClasses = recClassesMax,
+                recStepsMean = medianOf(stepsMeans),
+                recStepsMax = recStepsMax,
             ),
         )
     }
@@ -1294,7 +1373,13 @@ object BenchRunner {
         val detPostTimes = ArrayList<Double>(pages.size)
         val recInfTimes = ArrayList<Double>(pages.size)
         val recPostTimes = ArrayList<Double>(pages.size)
-        val infOnlyTimes = ArrayList<Double>(pages.size)
+        val recPostCopyTimes = ArrayList<Double>(pages.size)
+        val recPostDecTimes = ArrayList<Double>(pages.size)
+        val computeTimes = ArrayList<Double>(pages.size)
+        val lineCounts = ArrayList<Double>(pages.size)
+        val stepsMeans = ArrayList<Double>(pages.size)
+        var recClassesMax = 0
+        var recStepsMax = 0
         val perLang = LinkedHashMap<String, MutableList<Double>>()
         val perLangLine = LinkedHashMap<String, MutableList<Double>>()
         try {
@@ -1314,7 +1399,22 @@ object BenchRunner {
                 detPostTimes.add(res.detPostMs)
                 recInfTimes.add(res.recInfMs)
                 recPostTimes.add(res.recPostMs)
-                infOnlyTimes.add(res.infOnlyMs)
+                recPostCopyTimes.add(res.recPostCopyMs)
+                recPostDecTimes.add(res.recPostDecodeMs)
+                computeTimes.add(res.computeMs)
+                lineCounts.add(res.lines.size.toDouble())
+                stepsMeans.add(res.recStepsMean)
+                if (res.recClasses > recClassesMax) recClassesMax = res.recClasses
+                if (res.recStepsMax > recStepsMax) recStepsMax = res.recStepsMax
+                Log.i(
+                    STEP_TAG,
+                    String.format(
+                        Locale.US,
+                        "%s [%s]: tot=%.1f cmp=%.1f lines=%d cls=%d stepsMean=%.1f stepsMax=%d (recCopy=%.1f recDec=%.1f)",
+                        label, page.file, ms, res.computeMs, res.lines.size, res.recClasses, res.recStepsMean, res.recStepsMax,
+                        res.recPostCopyMs, res.recPostDecodeMs,
+                    )
+                )
 
                 diagOut?.add(
                     IndraPageDiag(
@@ -1337,7 +1437,7 @@ object BenchRunner {
                         CerUtils.lineMatchedCer(page.groundTruth, res.lines) * 100.0
                     )
                 }
-                onProgress("$label: ${i + 1}/${pages.size} (inf ${"%.0f".format(Locale.US, res.infOnlyMs)} / tot ${"%.0f".format(Locale.US, ms)} ms)")
+                onProgress("$label: ${i + 1}/${pages.size} (tot ${"%.0f".format(Locale.US, ms)} / cmp ${"%.0f".format(Locale.US, res.computeMs)} ms)")
             }
         } finally {
             sampler.cancel()
@@ -1373,7 +1473,13 @@ object BenchRunner {
                 detPostMs = medianOf(detPostTimes),
                 recInfMs = medianOf(recInfTimes),
                 recPostMs = medianOf(recPostTimes),
-                infOnlyMs = medianOf(infOnlyTimes),
+                recPostCopyMs = medianOf(recPostCopyTimes),
+                recPostDecodeMs = medianOf(recPostDecTimes),
+                computeMs = medianOf(computeTimes),
+                medianLines = medianOf(lineCounts),
+                recClasses = recClassesMax,
+                recStepsMean = medianOf(stepsMeans),
+                recStepsMax = recStepsMax,
             ),
         )
     }
@@ -1960,8 +2066,9 @@ object BenchRunner {
         crashedSteps: Map<String, String>,
         failedSteps: Map<String, String>,
         ncnnWarnings: List<String>,
+        abSuite: AbSuiteResult?,
     ): String = buildString {
-        appendLine("## ScreenAI × Paddle ORT × Paddle NCNN × IndraOCR × ML Kit × LODE Android Bench Report (v4.1)")
+        appendLine("## ScreenAI × Paddle ORT × Paddle NCNN × IndraOCR × ML Kit × LODE Android Bench Report (v4.2)")
         appendLine("- **Device:** ${device.formatLine()}")
         appendLine("- **CPU topology:** ${device.cpu.formatLine()}")
         appendLine("- **ScreenAI lib:** `$libVer` (`arm64-v8a`), CIPD `${manifest.cipdPackage}` @ `${manifest.cipdVersion}` (`${manifest.cipdInstance}`)")
@@ -2023,20 +2130,26 @@ object BenchRunner {
                 )
             )
         }
+        if (abSuite != null && abSuite.roundResults.isNotEmpty()) {
+            appendLine()
+            append(RuntimeAbRunner.formatSectionMarkdown(abSuite))
+        }
         appendLine()
         val stagedEngines = engines.filter { it.stages != null }
         if (stagedEngines.isNotEmpty()) {
-            appendLine("### Per-Stage Timing Breakdown (Median ms — Inference-Only Headline = Det Inf + Rec Inf)")
-            appendLine("| Engine | **Inf-Only ms** | Total ms | Preprocess | Det Inf | Det Post | Rec Inf | Rec Post |")
-            appendLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+            appendLine("### Per-Stage Timing Breakdown (Median ms — Headline: Total ms & Compute = Inf + Post)")
+            appendLine("| Engine | **Total ms** | **Compute ms** | Preprocess | Det Inf | Det Post | Rec Inf | Rec Post (`Copy` + `Dec`) | Lines / Cls / Steps(mean,max) |")
+            appendLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
             for (e in stagedEngines) {
                 val st = e.stages!!
                 appendLine(
                     String.format(
                         Locale.US,
-                        "| %s | **%.1f** | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f |",
-                        e.engineName, st.infOnlyMs, e.medianPageMs,
-                        st.preMs, st.detInfMs, st.detPostMs, st.recInfMs, st.recPostMs,
+                        "| %s | **%.1f** | **%.1f** | %.1f | %.1f | %.1f | %.1f | %.1f (%.1f+%.1f) | %.0f / %d / %.0f,%d |",
+                        e.engineName, e.medianPageMs, st.computeMs,
+                        st.preMs, st.detInfMs, st.detPostMs, st.recInfMs,
+                        st.recPostMs, st.recPostCopyMs, st.recPostDecodeMs,
+                        st.medianLines, st.recClasses, st.recStepsMean, st.recStepsMax,
                     )
                 )
             }

@@ -45,6 +45,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnDownloadPaddleNcnn: Button
     private lateinit var btnDownloadIndra: Button
     private lateinit var btnRunAll: Button
+    private lateinit var btnRunAbOnly: Button
     private lateinit var btnResume: Button
     private lateinit var btnCopy: Button
     private lateinit var btnCopyPartial: Button
@@ -82,6 +83,7 @@ class MainActivity : AppCompatActivity() {
         btnDownloadPaddleNcnn = findViewById(R.id.btnDownloadPaddleNcnn)
         btnDownloadIndra = findViewById(R.id.btnDownloadIndra)
         btnRunAll = findViewById(R.id.btnRunAll)
+        btnRunAbOnly = findViewById(R.id.btnRunAbOnly)
         btnResume = findViewById(R.id.btnResume)
         btnCopy = findViewById(R.id.btnCopy)
         btnCopyPartial = findViewById(R.id.btnCopyPartial)
@@ -110,6 +112,7 @@ class MainActivity : AppCompatActivity() {
         btnDownloadPaddleNcnn.setOnClickListener { downloadPaddleNcnnModels() }
         btnDownloadIndra.setOnClickListener { confirmAndDownloadIndraModels() }
         btnRunAll.setOnClickListener { runAllBenchmarks(resume = false) }
+        btnRunAbOnly.setOnClickListener { runAllBenchmarks(resume = false, overrideSections = setOf(BenchSection.RUNTIME_AB)) }
         btnResume.setOnClickListener { runAllBenchmarks(resume = true) }
         btnCopy.setOnClickListener { copyTextToClipboard("ScreenAI Bench Results", etResults.text.toString()) }
         btnCopyPartial.setOnClickListener { copyPartialResults() }
@@ -254,6 +257,7 @@ class MainActivity : AppCompatActivity() {
         btnDownloadPaddleNcnn.isEnabled = !isBusy
         btnDownloadIndra.isEnabled = !isBusy
         btnRunAll.isEnabled = !isBusy
+        btnRunAbOnly.isEnabled = !isBusy
         btnResume.isEnabled = !isBusy && (BenchCheckpoint.loadState(this)?.inProgress == true)
         btnCopyPartial.isEnabled = BenchCheckpoint.hasPartialResults(this)
         btnImportLode.isEnabled = !isBusy
@@ -422,15 +426,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun runAllBenchmarks(resume: Boolean) {
+    private fun runAllBenchmarks(resume: Boolean, overrideSections: Set<BenchSection>? = null) {
         if (busy) return
-        val enabled = sectionCheckboxes.filterValues { it.isChecked }.keys
+        val enabled = overrideSections ?: sectionCheckboxes.filterValues { it.isChecked }.keys
         if (enabled.isEmpty()) {
             Toast.makeText(this, "Enable at least one section", Toast.LENGTH_SHORT).show()
             return
         }
         if (BenchSection.SCREENAI in enabled && !CipdRangeDownloader.isBasePresent(this)) {
             Toast.makeText(this, "Download ScreenAI models first (or uncheck ScreenAI)", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (enabled == setOf(BenchSection.RUNTIME_AB) &&
+            !PaddleModelDownloader.areModelsPresent(this) &&
+            !PaddleNcnnDownloader.areModelsPresent(this)
+        ) {
+            Toast.makeText(this, "Download Paddle ORT and/or Paddle NCNN models first", Toast.LENGTH_SHORT).show()
             return
         }
         val modeLabel = if (resume) "Resuming benchmark suite (skipping completed & crashed step)..." else "Running benchmark suite (${enabled.size} sections)..."

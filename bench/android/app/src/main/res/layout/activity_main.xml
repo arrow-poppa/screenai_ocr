@@ -42,43 +42,52 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:text="@string/btn_run_all"
-            android:textSize="10sp" />
+            android:textSize="9sp" />
+
+        <Button
+            android:id="@+id/btnRunAbOnly"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="2dp"
+            android:layout_weight="1.2"
+            android:text="@string/btn_run_ab_only"
+            android:textSize="9sp" />
 
         <Button
             android:id="@+id/btnResume"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="3dp"
-            android:layout_weight="1"
+            android:layout_marginStart="2dp"
+            android:layout_weight="0.9"
             android:text="@string/btn_resume"
-            android:textSize="10sp" />
+            android:textSize="9sp" />
 
         <Button
             android:id="@+id/btnCopy"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="3dp"
-            android:layout_weight="1"
+            android:layout_marginStart="2dp"
+            android:layout_weight="0.9"
             android:text="@string/btn_copy"
-            android:textSize="10sp" />
+            android:textSize="9sp" />
 
         <Button
             android:id="@+id/btnCopyPartial"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="3dp"
-            android:layout_weight="1"
+            android:layout_marginStart="2dp"
+            android:layout_weight="0.9"
             android:text="@string/btn_copy_partial"
-            android:textSize="10sp" />
+            android:textSize="9sp" />
 
         <Button
             android:id="@+id/btnCopyCrash"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="3dp"
-            android:layout_weight="1"
+            android:layout_marginStart="2dp"
+            android:layout_weight="0.9"
             android:text="@string/btn_copy_crash"
-            android:textSize="10sp" />
+            android:textSize="9sp" />
     </LinearLayout>
 
     <LinearLayout

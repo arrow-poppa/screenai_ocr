@@ -7,6 +7,7 @@ import org.json.JSONObject
 import java.io.File
 
 enum class BenchSection(val id: String, val label: String, val defaultEnabled: Boolean = true) {
+    RUNTIME_AB("runtime_ab", "Runtime A/B (v4.2)"),
     SCREENAI("screenai", "ScreenAI"),
     PADDLE_ORT_UNBATCHED("paddle_ort_unbatched", "Paddle ORT unbatched"),
     PADDLE_ORT_BATCHED("paddle_ort_batched", "Paddle ORT batched"),

@@ -42,7 +42,11 @@ class IndraOnnxEngine(
         var detInfMs = 0.0
         var detPostMs = 0.0
         var recInfMs = 0.0
-        var recPostMs = 0.0
+        var recPostCopyMs = 0.0
+        var recPostDecodeMs = 0.0
+        var recBoxCount = 0
+        var recStepsSum = 0
+        var recStepsMax = 0
         var adaptiveFired = false
         var adaptiveSide = DET_LONG_SIDE
     }
@@ -98,7 +102,8 @@ class IndraOnnxEngine(
         val boxes = detectBoxes(bitmap, acc)
         if (boxes.isEmpty()) {
             return StageTimedResult(
-                emptyList(), acc.preMs, acc.detInfMs, acc.detPostMs, acc.recInfMs, acc.recPostMs,
+                emptyList(), acc.preMs, acc.detInfMs, acc.detPostMs, acc.recInfMs, 0.0,
+                0.0, 0.0, tokens.size, 0.0, 0,
                 acc.adaptiveFired, acc.adaptiveSide,
             )
         }
@@ -134,8 +139,11 @@ class IndraOnnxEngine(
             pos = end
         }
         val lines = results.mapNotNull { it?.takeIf { s -> s.isNotEmpty() } }
+        val recPostMs = acc.recPostCopyMs + acc.recPostDecodeMs
+        val stepsMean = if (acc.recBoxCount > 0) acc.recStepsSum.toDouble() / acc.recBoxCount.toDouble() else 0.0
         return StageTimedResult(
-            lines, acc.preMs, acc.detInfMs, acc.detPostMs, acc.recInfMs, acc.recPostMs,
+            lines, acc.preMs, acc.detInfMs, acc.detPostMs, acc.recInfMs, recPostMs,
+            acc.recPostCopyMs, acc.recPostDecodeMs, tokens.size, stepsMean, acc.recStepsMax,
             acc.adaptiveFired, acc.adaptiveSide,
         )
     }
@@ -233,15 +241,20 @@ class IndraOnnxEngine(
                 arr[dstOff + x] = 1f - (resized[srcOff + x].toInt() and 0xFF) / 255f
             }
         }
+        val tensor = OnnxTensor.createTensor(env, inputBuf, longArrayOf(1L, 1L, ph.toLong(), pw.toLong()))
         acc.preMs += (System.nanoTime() - tPre) / 1e6
 
-        val tInf = System.nanoTime()
         val out: FloatArray
         val oh: Int
         val ow: Int
-        OnnxTensor.createTensor(env, inputBuf, longArrayOf(1L, 1L, ph.toLong(), pw.toLong())).use { tensor ->
-            session.run(mapOf(detInputName to tensor), opts).use { res ->
-                val t = res[0] as OnnxTensor
+        try {
+            val tInf = System.nanoTime()
+            val res = session.run(mapOf(detInputName to tensor), opts)
+            acc.detInfMs += (System.nanoTime() - tInf) / 1e6
+
+            val tPostCopy = System.nanoTime()
+            res.use { r ->
+                val t = r[0] as OnnxTensor
                 val shape = t.info.shape
                 oh = shape[2].toInt()
                 ow = shape[3].toInt()
@@ -249,8 +262,10 @@ class IndraOnnxEngine(
                 out = FloatArray(fb.remaining())
                 fb.get(out)
             }
+            acc.detPostMs += (System.nanoTime() - tPostCopy) / 1e6
+        } finally {
+            tensor.close()
         }
-        acc.detInfMs += (System.nanoTime() - tInf) / 1e6
 
         val tPost = System.nanoTime()
         val decoded = decodeLines(out, oh, ow)
@@ -381,25 +396,29 @@ class IndraOnnxEngine(
             }
             widthsArr[k] = p.width.toLong()
         }
-        acc.preMs += (System.nanoTime() - tPre) / 1e6
-
         val inputs = linkedMapOf<String, OnnxTensor>()
         try {
-            val tInf = System.nanoTime()
             inputs[recInputImageName] = OnnxTensor.createTensor(
                 env, dataBuf, longArrayOf(batch.size.toLong(), 1L, height.toLong(), paddedW.toLong())
             )
             inputs[recInputWidthsName] = OnnxTensor.createTensor(
                 env, LongBuffer.wrap(widthsArr), longArrayOf(batch.size.toLong())
             )
+            acc.preMs += (System.nanoTime() - tPre) / 1e6
+
+            val tInf = System.nanoTime()
+            val res = session.run(inputs, opts)
+            acc.recInfMs += (System.nanoTime() - tInf) / 1e6
+
+            val tCopy = System.nanoTime()
             val steps: Int
             val ids: LongArray
             val conf: FloatArray
             val lengths: LongArray
-            session.run(inputs, opts).use { res ->
-                val idsTensor = res.get("ids").get() as OnnxTensor
-                val confTensor = res.get("conf").get() as OnnxTensor
-                val lenTensor = res.get("lengths").get() as OnnxTensor
+            res.use { r ->
+                val idsTensor = r.get("ids").get() as OnnxTensor
+                val confTensor = r.get("conf").get() as OnnxTensor
+                val lenTensor = r.get("lengths").get() as OnnxTensor
 
                 steps = idsTensor.info.shape[1].toInt()
                 val idsBuf = idsTensor.longBuffer
@@ -409,12 +428,15 @@ class IndraOnnxEngine(
                 val lenBuf = lenTensor.longBuffer
                 lengths = LongArray(lenBuf.remaining()).also { lenBuf.get(it) }
             }
-            acc.recInfMs += (System.nanoTime() - tInf) / 1e6
+            acc.recPostCopyMs += (System.nanoTime() - tCopy) / 1e6
 
             val tPost = System.nanoTime()
             val out = ArrayList<String>(batch.size)
             for (k in batch.indices) {
                 val valid = lengths.getOrElse(k) { steps.toLong() }.toInt().coerceIn(0, steps)
+                acc.recBoxCount++
+                acc.recStepsSum += valid
+                if (valid > acc.recStepsMax) acc.recStepsMax = valid
                 var prev = 0L
                 var sum = 0f
                 var read = 0
@@ -440,7 +462,7 @@ class IndraOnnxEngine(
                     out.add(Normalizer.normalize(sb.toString(), Normalizer.Form.NFC).trim())
                 }
             }
-            acc.recPostMs += (System.nanoTime() - tPost) / 1e6
+            acc.recPostDecodeMs += (System.nanoTime() - tPost) / 1e6
             return out
         } finally {
             inputs.values.forEach { it.close() }

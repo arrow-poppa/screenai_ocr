@@ -17,6 +17,7 @@ class PaddleNcnnEngine(
     private val context: Context,
     private val numThreads: Int,
     private val parallelExtractors: Int = 1,
+    private val openmpBlocktime: Int = -1,
 ) {
     private data class NormSpec(
         val mean: FloatArray,
@@ -38,7 +39,7 @@ class PaddleNcnnEngine(
             val bin = PaddleNcnnDownloader.fileFor(context, "det", "model.bin")
             val info = PaddleNcnnDownloader.fileFor(context, "det", "MODEL_INFO.json")
             detNorm = parseModelInfo(info, DEFAULT_DET_NORM)
-            detPtr = PpocrNative.nativeNcnnLoad(param.absolutePath, bin.absolutePath, numThreads)
+            detPtr = PpocrNative.nativeNcnnLoad(param.absolutePath, bin.absolutePath, numThreads, openmpBlocktime)
             if (detPtr == 0L) {
                 error("Failed to load Paddle NCNN detector from ${param.absolutePath}")
             }
@@ -56,7 +57,7 @@ class PaddleNcnnEngine(
             recNorm = parseModelInfo(info, DEFAULT_REC_NORM)
             recDict = loadDict(dictFile)
             val recThreads = if (parallelExtractors >= 2) maxOf(1, numThreads / 2) else numThreads
-            recPtr = PpocrNative.nativeNcnnLoad(param.absolutePath, bin.absolutePath, recThreads)
+            recPtr = PpocrNative.nativeNcnnLoad(param.absolutePath, bin.absolutePath, recThreads, openmpBlocktime)
             if (recPtr == 0L) {
                 error("Failed to load Paddle NCNN recognizer ($key) from ${param.absolutePath}")
             }
@@ -67,7 +68,8 @@ class PaddleNcnnEngine(
     fun recognizeTimed(bitmap: Bitmap, script: String): StageTimedResult {
         initForScript(script)
         val rgba = ScreenAiNative.bitmapToRgbaBytes(bitmap)
-        val stageMs = DoubleArray(5)
+        val stageMs = DoubleArray(7)
+        val recStats = IntArray(4)
         val mismatchOut = arrayOfNulls<String>(1)
         val lines = PpocrNative.nativeNcnnRunPage(
             detPtr = detPtr,
@@ -87,8 +89,13 @@ class PaddleNcnnEngine(
             dict = recDict,
             parallelExtractors = parallelExtractors,
             stageMs = stageMs,
+            recStats = recStats,
             mismatchOut = mismatchOut,
         )
+        val boxCount = recStats[0]
+        val recClasses = recStats[1]
+        val stepsMean = if (boxCount > 0) recStats[2].toDouble() / boxCount.toDouble() else 0.0
+        val stepsMax = recStats[3]
         return StageTimedResult(
             lines = lines.toList(),
             preMs = stageMs[0],
@@ -96,6 +103,11 @@ class PaddleNcnnEngine(
             detPostMs = stageMs[2],
             recInfMs = stageMs[3],
             recPostMs = stageMs[4],
+            recPostCopyMs = stageMs[5],
+            recPostDecodeMs = stageMs[6],
+            recClasses = recClasses,
+            recStepsMean = stepsMean,
+            recStepsMax = stepsMax,
             warning = mismatchOut[0],
         )
     }

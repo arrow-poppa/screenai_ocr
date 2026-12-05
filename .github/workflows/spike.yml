@@ -902,6 +902,10 @@ jobs:
           NCNN_DIR=$(dirname "$NCNN_CMAKE")
           echo "NCNN_DIR=$NCNN_DIR" >> "$GITHUB_ENV"
           echo "Verified Tencent NCNN 20260526 Android arm64-v8a at $NCNN_DIR"
+          NCNN_INC="$(dirname "$NCNN_DIR")/../../include/ncnn"
+          echo "--- NCNN 20260526 header verification ---"
+          grep -nE "set_cpu_powersave|get_big_cpu_count" "$NCNN_INC/cpu.h"
+          grep -nE "openmp_blocktime" "$NCNN_INC/option.h"
 
           MANIFEST_URL="https://github.com/arrow-poppa/chimahon/releases/download/ocr-models-v1/manifest.json"
           curl -sfL -o /tmp/ncnn_manifest.json "$MANIFEST_URL"
