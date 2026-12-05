@@ -145,10 +145,11 @@ class PaddleOnnxEngine(
 
         if (!batched) {
             for (i in 0 until boxCount) {
-                val x0 = flatBoxes[i * 4]
-                val y0 = flatBoxes[i * 4 + 1]
-                val x1 = flatBoxes[i * 4 + 2]
-                val y1 = flatBoxes[i * 4 + 3]
+                val x0 = flatBoxes[i * 4].coerceIn(0, origW)
+                val y0 = flatBoxes[i * 4 + 1].coerceIn(0, origH)
+                val x1 = flatBoxes[i * 4 + 2].coerceIn(0, origW)
+                val y1 = flatBoxes[i * 4 + 3].coerceIn(0, origH)
+                if (x1 <= x0 || y1 <= y0) continue
 
                 t0 = System.nanoTime()
                 val recNchw = PpocrNative.nativeRecPreprocess(
@@ -158,6 +159,7 @@ class PaddleOnnxEngine(
                 )
                 val tw = outW[0]
                 preMs += (System.nanoTime() - t0) / 1e6
+                if (tw <= 0 || recNchw.size < 3 * recH * tw) continue
 
                 t0 = System.nanoTime()
                 val logits: FloatArray
@@ -191,16 +193,19 @@ class PaddleOnnxEngine(
             t0 = System.nanoTime()
             val crops = ArrayList<CropItem>(boxCount)
             for (i in 0 until boxCount) {
-                val x0 = flatBoxes[i * 4]
-                val y0 = flatBoxes[i * 4 + 1]
-                val x1 = flatBoxes[i * 4 + 2]
-                val y1 = flatBoxes[i * 4 + 3]
+                val x0 = flatBoxes[i * 4].coerceIn(0, origW)
+                val y0 = flatBoxes[i * 4 + 1].coerceIn(0, origH)
+                val x1 = flatBoxes[i * 4 + 2].coerceIn(0, origW)
+                val y1 = flatBoxes[i * 4 + 3].coerceIn(0, origH)
+                if (x1 <= x0 || y1 <= y0) continue
                 val recNchw = PpocrNative.nativeRecPreprocess(
                     rgba, origW, origH, x0, y0, x1, y1,
                     recH, PaddleNcnnEngine.REC_MAX_W,
                     REC_MEAN, REC_STD, false, outW
                 )
-                crops.add(CropItem(i, outW[0], recNchw))
+                val tw = outW[0]
+                if (tw <= 0 || recNchw.size < 3 * recH * tw) continue
+                crops.add(CropItem(i, tw, recNchw))
             }
             crops.sortBy { it.width }
             preMs += (System.nanoTime() - t0) / 1e6

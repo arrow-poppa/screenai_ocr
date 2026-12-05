@@ -13,6 +13,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
+import android.util.Log
 import dev.screenai.bench.lode.LodeBenchEngine
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -141,6 +142,8 @@ data class IsolationResult(
 )
 
 object BenchRunner {
+    private const val STEP_TAG = "BenchStep"
+
     // Best SCREENAI_REC_BATCH values from CI arm64 experiment (batch=4 fastest, batch=2 lowest peak).
     val EXPOSED_REC_BATCHES = listOf(4, 2)
 
@@ -186,6 +189,8 @@ object BenchRunner {
 
     suspend fun runAll(
         context: Context,
+        enabledSections: Set<BenchSection> = BenchSection.values().toSet(),
+        resume: Boolean = false,
         onProgress: (String) -> Unit,
     ): String {
         val device = MemoryMetrics.deviceSummary(context)
@@ -204,156 +209,411 @@ object BenchRunner {
         val euroAll = euroLatn + euroCyrl + euroGrek
         val jaPages = allPages.filter { it.category == "ja" }
 
-        if (!ScreenAiNative.ensureLoaded(context)) {
-            throw IllegalStateException("Failed to load libchromescreenai.so")
+        val screenAiLoaded = if (CipdRangeDownloader.isBasePresent(context)) {
+            ScreenAiNative.ensureLoaded(context)
+        } else {
+            false
         }
-        val libVer = ScreenAiNative.nativeGetVersion()
+        val libVer = if (screenAiLoaded) ScreenAiNative.nativeGetVersion() else "(not loaded)"
         val appStartMem = MemoryMetrics.sampleSelf()
+
+        val initialHeader = buildString {
+            appendLine("## ScreenAI × Paddle ORT × Paddle NCNN × IndraOCR × ML Kit × LODE Android Bench Report (v4.1 — Incremental Log)")
+            appendLine("- **Device:** ${device.formatLine()}")
+            appendLine("- **CPU topology:** ${device.cpu.formatLine()}")
+            appendLine("- **App start memory:** ${appStartMem.formatShort()}")
+            appendLine("- **Sections enabled:** ${enabledSections.joinToString(", ") { it.label }}")
+            appendLine()
+        }
+
+        var ckpt = if (resume) {
+            BenchCheckpoint.prepareResume(context) ?: BenchCheckpoint.startFreshRun(context, initialHeader)
+        } else {
+            BenchCheckpoint.startFreshRun(context, initialHeader)
+        }
+
+        val failedSteps = LinkedHashMap<String, String>()
+        val ncnnWarnings = ArrayList<String>()
+
+        fun shouldRun(stepId: String): Boolean {
+            if (stepId in ckpt.completedStepIds || stepId in ckpt.crashedSteps) {
+                Log.i(STEP_TAG, "SKIP $stepId (already completed or crashed on previous run)")
+                return false
+            }
+            return true
+        }
+
+        fun updatePage(stepId: String, section: String, engine: String, threads: String, pageIdx: Int) {
+            ckpt = BenchCheckpoint.markStepProgress(context, ckpt, stepId, section, engine, threads, pageIdx)
+        }
+
+        suspend fun <T> runGuardedStep(
+            stepId: String,
+            section: String,
+            engine: String,
+            threads: String,
+            formatChunk: (T) -> String,
+            block: suspend (onPage: (Int) -> Unit) -> T,
+        ): T? {
+            if (!shouldRun(stepId)) return null
+            Log.i(STEP_TAG, "START $stepId | $section | $engine | $threads")
+            ckpt = BenchCheckpoint.markStepProgress(context, ckpt, stepId, section, engine, threads, 0)
+            return try {
+                val res = block { pageIdx -> updatePage(stepId, section, engine, threads, pageIdx) }
+                val chunk = formatChunk(res)
+                ckpt = BenchCheckpoint.markStepDone(context, ckpt, stepId, chunk)
+                Log.i(STEP_TAG, "END $stepId | OK")
+                res
+            } catch (t: Throwable) {
+                val err = "${t.javaClass.simpleName}: ${t.message ?: t.toString()}"
+                Log.e(STEP_TAG, "END $stepId | FAILED: $err", t)
+                failedSteps[stepId] = "$section / $engine ($threads) -> $err"
+                ckpt = BenchCheckpoint.markStepDone(
+                    context,
+                    ckpt,
+                    stepId,
+                    "- **FAILED** `$stepId` ($section / $engine / $threads): `$err`\n",
+                )
+                null
+            }
+        }
+
+        fun formatEngineChunk(e: EngineCompareRow): String {
+            val infPart = e.stages?.let {
+                String.format(
+                    Locale.US,
+                    " | inf=%.1f ms (pre=%.1f det=%.1f+%.1f rec=%.1f+%.1f)",
+                    it.infOnlyMs, it.preMs, it.detInfMs, it.detPostMs, it.recInfMs, it.recPostMs,
+                )
+            } ?: ""
+            val meanCer = e.perLangCerPct.values.filter { !it.isNaN() }.takeIf { it.isNotEmpty() }?.average()
+            val meanLineCer = e.perLangLineCerPct.values.filter { !it.isNaN() }.takeIf { it.isNotEmpty() }?.average()
+            val cerPart = if (meanCer != null && meanLineCer != null) {
+                String.format(Locale.US, " | CER=%.2f%% (line=%.2f%%)", meanCer, meanLineCer)
+            } else ""
+            return String.format(
+                Locale.US,
+                "- **%s** (%s): init=%.0f ms, 1st=%.0f ms, med=%.0f ms%s | PSS start=%.1f peak=%.1f (nat=%.1f) unload=%.1f MB%s\n",
+                e.engineName, e.threadsLabel, e.initMs, e.firstPageMs, e.medianPageMs,
+                infPart, e.pssStart.pssMb(), e.pssPeak.pssMb(), e.pssPeak.nativeHeapMb(), e.pssAfterUnload.pssMb(), cerPart,
+            )
+        }
 
         // =========================================================================
         // 1. ALL ScreenAI measurements FIRST (before ML Kit / Paddle / LODE touch process RAM)
         // =========================================================================
         val correctnessPages = euroAll + if ("Jpan" in installed) jaPages else emptyList()
-        onProgress("Checking linux-arm64 hash parity on ${correctnessPages.size} pages...")
-        val (macMatches, linuxMatches) = runCorrectnessPass(context, modelDir, installed, correctnessPages)
-
-        onProgress("Running ScreenAI (auto half cores=${autoThreads}t/${autoThreads}p shared, scoped) on ${euroAll.size} European pages...")
-        val (saScopedRow, scopedPeakByScriptMb) = runScreenAiEuroScoped(context, modelDir, autoThreads, euroAll, onProgress)
-
-        onProgress("Running ScreenAI (all scripts enabled) on ${euroAll.size} European pages...")
-        val saAllEnabledRow = runScreenAiEuroAllEnabled(context, modelDir, autoThreads, euroAll, onProgress)
-
-        val allowlistCompare = AllowlistCompareResult(
-            allEnabledPeakPssMb = saAllEnabledRow.pssPeak.pssMb(),
-            allEnabledMeanCerPct = saAllEnabledRow.perLangCerPct.values.filter { !it.isNaN() }.average(),
-            scopedPeakPssMb = saScopedRow.pssPeak.pssMb(),
-            scopedMeanCerPct = saScopedRow.perLangCerPct.values.filter { !it.isNaN() }.average(),
-            scopedPeakByScriptMb = scopedPeakByScriptMb,
-            installedCount = installed.size,
-        )
-
-        val latinConfigs = mutableListOf(
-            BenchConfig("auto (half cores=${autoThreads}t/${autoThreads}p) shared=on batch=8", autoThreads, autoThreads, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
-            BenchConfig("4t/4p shared=on batch=8", 4, 4, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
-            BenchConfig("3t/3p shared=on batch=8", 3, 3, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
-            BenchConfig("2t/2p shared=on batch=8", 2, 2, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
-            BenchConfig("1t/1p shared=on batch=8", 1, 1, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
-            BenchConfig("4t/4p shared=off batch=8 (base)", 4, 4, lightMode = false, shared = false, recBatch = 8, enabledScripts = "NONE"),
-        )
-        for (b in EXPOSED_REC_BATCHES) {
-            latinConfigs.add(
-                BenchConfig("2t/2p shared=on batch=$b", 2, 2, lightMode = false, shared = true, recBatch = b, enabledScripts = "NONE")
-            )
-        }
-
-        val latinResults = ArrayList<ConfigResult>(latinConfigs.size)
-        for ((idx, cfg) in latinConfigs.withIndex()) {
-            onProgress("ScreenAI Latin ${idx + 1}/${latinConfigs.size}: ${cfg.label}...")
-            latinResults.add(runSingleConfig(context, modelDir, cfg, euroLatn, onProgress))
-        }
-
+        var macMatches = 0
+        var linuxMatches = 0
+        var saScopedRow: EngineCompareRow? = null
+        var scopedPeakByScriptMb: Map<String, Double> = emptyMap()
+        var saAllEnabledRow: EngineCompareRow? = null
+        val latinResults = ArrayList<ConfigResult>()
         val jaResults = ArrayList<ConfigResult>()
-        if ("Jpan" in installed && jaPages.isNotEmpty()) {
-            val jaCfgs = listOf(
-                BenchConfig("Jpan 2t/2p light=off shared=on", 2, 2, lightMode = false, shared = true, recBatch = 4, enabledScripts = "Jpan"),
-                BenchConfig("Jpan 2t/2p light=on  shared=on", 2, 2, lightMode = true, shared = true, recBatch = 4, enabledScripts = "Jpan"),
+
+        if (BenchSection.SCREENAI in enabledSections && screenAiLoaded) {
+            runGuardedStep(
+                stepId = "screenai_correctness",
+                section = BenchSection.SCREENAI.label,
+                engine = "ScreenAI correctness",
+                threads = "2t/2p",
+                formatChunk = { (m, l) -> "- **ScreenAI correctness:** linux-arm64=`$l/${correctnessPages.size}`, mac-arm64=`$m/${correctnessPages.size}`\n" },
+            ) { onPage ->
+                onProgress("Checking linux-arm64 hash parity on ${correctnessPages.size} pages...")
+                runCorrectnessPass(context, modelDir, installed, correctnessPages, onPage)
+            }?.let { (m, l) ->
+                macMatches = m
+                linuxMatches = l
+            }
+
+            runGuardedStep(
+                stepId = "screenai_scoped",
+                section = BenchSection.SCREENAI.label,
+                engine = "ScreenAI scoped",
+                threads = "${autoThreads}t/${autoThreads}p",
+                formatChunk = { (row, _) -> formatEngineChunk(row) },
+            ) { onPage ->
+                onProgress("Running ScreenAI (auto half cores=${autoThreads}t/${autoThreads}p shared, scoped) on ${euroAll.size} European pages...")
+                runScreenAiEuroScoped(context, modelDir, autoThreads, euroAll, onProgress, onPage)
+            }?.let { (row, peaks) ->
+                saScopedRow = row
+                scopedPeakByScriptMb = peaks
+            }
+
+            saAllEnabledRow = runGuardedStep(
+                stepId = "screenai_all_enabled",
+                section = BenchSection.SCREENAI.label,
+                engine = "ScreenAI all-enabled",
+                threads = "${autoThreads}t/${autoThreads}p",
+                formatChunk = { formatEngineChunk(it) },
+            ) { onPage ->
+                onProgress("Running ScreenAI (all scripts enabled) on ${euroAll.size} European pages...")
+                runScreenAiEuroAllEnabled(context, modelDir, autoThreads, euroAll, onProgress, onPage)
+            }
+
+            val latinConfigs = mutableListOf(
+                BenchConfig("auto (half cores=${autoThreads}t/${autoThreads}p) shared=on batch=8", autoThreads, autoThreads, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
+                BenchConfig("4t/4p shared=on batch=8", 4, 4, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
+                BenchConfig("3t/3p shared=on batch=8", 3, 3, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
+                BenchConfig("2t/2p shared=on batch=8", 2, 2, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
+                BenchConfig("1t/1p shared=on batch=8", 1, 1, lightMode = false, shared = true, recBatch = 8, enabledScripts = "NONE"),
+                BenchConfig("4t/4p shared=off batch=8 (base)", 4, 4, lightMode = false, shared = false, recBatch = 8, enabledScripts = "NONE"),
             )
-            for (cfg in jaCfgs) {
-                onProgress("ScreenAI Optional Jpan: ${cfg.label}...")
-                jaResults.add(runSingleConfig(context, modelDir, cfg, jaPages, onProgress))
+            for (b in EXPOSED_REC_BATCHES) {
+                latinConfigs.add(
+                    BenchConfig("2t/2p shared=on batch=$b", 2, 2, lightMode = false, shared = true, recBatch = b, enabledScripts = "NONE")
+                )
+            }
+
+            for ((idx, cfg) in latinConfigs.withIndex()) {
+                runGuardedStep(
+                    stepId = "screenai_latin_$idx",
+                    section = BenchSection.SCREENAI.label,
+                    engine = "ScreenAI Latin: ${cfg.label}",
+                    threads = "${cfg.threads}t/${cfg.pool}p",
+                    formatChunk = { r ->
+                        String.format(
+                            Locale.US,
+                            "- **ScreenAI Latin %s:** init=%.0f ms, med=%.0f ms, peak=%.1f MB (nat=%.1f), purge=%.1f MB\n",
+                            r.config.label, r.coldInitMs, r.medianPageMs, r.pssPeak.pssMb(), r.pssPeak.nativeHeapMb(), r.pssAfterPurge.pssMb(),
+                        )
+                    },
+                ) { onPage ->
+                    onProgress("ScreenAI Latin ${idx + 1}/${latinConfigs.size}: ${cfg.label}...")
+                    runSingleConfig(context, modelDir, cfg, euroLatn, onProgress, onPage)
+                }?.let { latinResults.add(it) }
+            }
+
+            if ("Jpan" in installed && jaPages.isNotEmpty()) {
+                val jaCfgs = listOf(
+                    BenchConfig("Jpan 2t/2p light=off shared=on", 2, 2, lightMode = false, shared = true, recBatch = 4, enabledScripts = "Jpan"),
+                    BenchConfig("Jpan 2t/2p light=on  shared=on", 2, 2, lightMode = true, shared = true, recBatch = 4, enabledScripts = "Jpan"),
+                )
+                for ((idx, cfg) in jaCfgs.withIndex()) {
+                    runGuardedStep(
+                        stepId = "screenai_jpan_$idx",
+                        section = BenchSection.SCREENAI.label,
+                        engine = cfg.label,
+                        threads = "${cfg.threads}t/${cfg.pool}p",
+                        formatChunk = { r ->
+                            String.format(
+                                Locale.US,
+                                "- **%s:** med=%.0f ms, peak=%.1f MB, CER=%.2f%%\n",
+                                r.config.label, r.medianPageMs, r.pssPeak.pssMb(), r.perLangCerPct["ja"] ?: Double.NaN,
+                            )
+                        },
+                    ) { onPage ->
+                        onProgress("ScreenAI Optional Jpan: ${cfg.label}...")
+                        runSingleConfig(context, modelDir, cfg, jaPages, onProgress, onPage)
+                    }?.let { jaResults.add(it) }
+                }
             }
         }
 
+        val allowlistCompare = if (saScopedRow != null && saAllEnabledRow != null) {
+            AllowlistCompareResult(
+                allEnabledPeakPssMb = saAllEnabledRow!!.pssPeak.pssMb(),
+                allEnabledMeanCerPct = saAllEnabledRow!!.perLangCerPct.values.filter { !it.isNaN() }.average(),
+                scopedPeakPssMb = saScopedRow!!.pssPeak.pssMb(),
+                scopedMeanCerPct = saScopedRow!!.perLangCerPct.values.filter { !it.isNaN() }.average(),
+                scopedPeakByScriptMb = scopedPeakByScriptMb,
+                installedCount = installed.size,
+            )
+        } else null
+
         // =========================================================================
-        // 2. Clean-unload engines BEFORE leaking engines:
-        //    (a) Paddle ORT unbatched (2t/3t/4t)
-        //    (b) Paddle ORT batched, Lookitan-style (2t/3t/4t + optional XNNPACK 3t)
-        //    IndraOCR (2t/3t/4t)
-        //    (c) Paddle NCNN unbatched (2t/3t/4t)
-        //    (c2) Paddle NCNN 2 parallel extractors (2t/3t/4t)
+        // 2. Clean-unload engines BEFORE leaking engines
         // =========================================================================
         val paddleRows = ArrayList<EngineCompareRow>()
         var xnnpackNote: String? = null
         if (paddleReady) {
-            for (t in listOf(2, 3, 4)) {
-                onProgress("Running Paddle ORT unbatched (${t}t) on ${euroAll.size} European pages...")
-                paddleRows.add(runPaddleBench(context, t, "Paddle ORT unbatched (${t}t)", euroAll, batched = false, useXnnpack = false, onProgress))
+            if (BenchSection.PADDLE_ORT_UNBATCHED in enabledSections) {
+                for (t in listOf(2, 3, 4)) {
+                    runGuardedStep(
+                        stepId = "paddle_ort_unbatched_${t}t",
+                        section = BenchSection.PADDLE_ORT_UNBATCHED.label,
+                        engine = "Paddle ORT unbatched",
+                        threads = "${t}t",
+                        formatChunk = { formatEngineChunk(it) },
+                    ) { onPage ->
+                        onProgress("Running Paddle ORT unbatched (${t}t) on ${euroAll.size} European pages...")
+                        runPaddleBench(context, t, "Paddle ORT unbatched (${t}t)", euroAll, batched = false, useXnnpack = false, onProgress, onPage)
+                    }?.let { paddleRows.add(it) }
+                }
             }
-            for (t in listOf(2, 3, 4)) {
-                onProgress("Running Paddle ORT batched (${t}t) on ${euroAll.size} European pages...")
-                paddleRows.add(runPaddleBench(context, t, "Paddle ORT batched (${t}t)", euroAll, batched = true, useXnnpack = false, onProgress))
+            if (BenchSection.PADDLE_ORT_BATCHED in enabledSections) {
+                for (t in listOf(2, 3, 4)) {
+                    runGuardedStep(
+                        stepId = "paddle_ort_batched_${t}t",
+                        section = BenchSection.PADDLE_ORT_BATCHED.label,
+                        engine = "Paddle ORT batched",
+                        threads = "${t}t",
+                        formatChunk = { formatEngineChunk(it) },
+                    ) { onPage ->
+                        onProgress("Running Paddle ORT batched (${t}t) on ${euroAll.size} European pages...")
+                        runPaddleBench(context, t, "Paddle ORT batched (${t}t)", euroAll, batched = true, useXnnpack = false, onProgress, onPage)
+                    }?.let { paddleRows.add(it) }
+                }
             }
-            onProgress("Running Paddle ORT batched + XNNPACK EP (3t) on ${euroAll.size} European pages...")
-            val xnnRes = runCatching {
-                runPaddleBench(context, 3, "Paddle ORT batched + XNNPACK (3t)", euroAll, batched = true, useXnnpack = true, onProgress)
+            if (BenchSection.XNNPACK in enabledSections) {
+                runGuardedStep(
+                    stepId = "paddle_ort_xnnpack_3t",
+                    section = BenchSection.XNNPACK.label,
+                    engine = "Paddle ORT batched + XNNPACK",
+                    threads = "3t",
+                    formatChunk = { row -> row?.let { formatEngineChunk(it) } ?: "- **Paddle ORT + XNNPACK (3t):** $xnnpackNote\n" },
+                ) { onPage ->
+                    onProgress("Running Paddle ORT batched + XNNPACK EP (3t) on ${euroAll.size} European pages...")
+                    try {
+                        runPaddleBench(context, 3, "Paddle ORT batched + XNNPACK (3t)", euroAll, batched = true, useXnnpack = true, onProgress, onPage)
+                    } catch (t: Throwable) {
+                        xnnpackNote = "Paddle ORT + XNNPACK EP (3t) unavailable: ${t.message}"
+                        null
+                    }
+                }?.let { paddleRows.add(it) }
             }
-            xnnRes.onSuccess { paddleRows.add(it) }
-                .onFailure { xnnpackNote = "Paddle ORT + XNNPACK EP (3t) unavailable: ${it.message}" }
         }
 
         val indraRows = ArrayList<EngineCompareRow>()
         val indraDiags = ArrayList<IndraPageDiag>()
-        if (indraReady) {
+        if (indraReady && BenchSection.INDRA in enabledSections) {
             for (t in listOf(2, 3, 4)) {
-                onProgress("Running IndraOCR (${t}t) on ${euroAll.size} European pages...")
-                val diagTarget = if (t == 3) indraDiags else null
-                indraRows.add(runIndraBench(context, t, "IndraOCR (${t}t)", euroAll, diagTarget, onProgress))
+                runGuardedStep(
+                    stepId = "indra_${t}t",
+                    section = BenchSection.INDRA.label,
+                    engine = "IndraOCR",
+                    threads = "${t}t",
+                    formatChunk = { formatEngineChunk(it) },
+                ) { onPage ->
+                    onProgress("Running IndraOCR (${t}t) on ${euroAll.size} European pages...")
+                    val diagTarget = if (t == 3) indraDiags else null
+                    runIndraBench(context, t, "IndraOCR (${t}t)", euroAll, diagTarget, onProgress, onPage)
+                }?.let { indraRows.add(it) }
             }
         }
 
         val paddleNcnnRows = ArrayList<EngineCompareRow>()
         if (paddleNcnnReady) {
-            for (t in listOf(2, 3, 4)) {
-                onProgress("Running Paddle NCNN unbatched (${t}t) on ${euroAll.size} European pages...")
-                paddleNcnnRows.add(runPaddleNcnnBench(context, t, 1, "Paddle NCNN unbatched (${t}t)", euroAll, onProgress))
+            if (BenchSection.PADDLE_NCNN in enabledSections) {
+                for (t in listOf(2, 3, 4)) {
+                    runGuardedStep(
+                        stepId = "paddle_ncnn_unbatched_${t}t",
+                        section = BenchSection.PADDLE_NCNN.label,
+                        engine = "Paddle NCNN unbatched",
+                        threads = "${t}t",
+                        formatChunk = { formatEngineChunk(it) },
+                    ) { onPage ->
+                        onProgress("Running Paddle NCNN unbatched (${t}t) on ${euroAll.size} European pages...")
+                        runPaddleNcnnBench(context, t, 1, "Paddle NCNN unbatched (${t}t)", euroAll, ncnnWarnings, onProgress, onPage)
+                    }?.let { paddleNcnnRows.add(it) }
+                }
             }
-            for (t in listOf(2, 3, 4)) {
-                val perEx = maxOf(1, t / 2)
-                onProgress("Running Paddle NCNN 2x parallel (${t}t: det=${t}t, rec=${perEx}+${perEx}) on ${euroAll.size} European pages...")
-                paddleNcnnRows.add(runPaddleNcnnBench(context, t, 2, "Paddle NCNN 2x parallel (${t}t: ${perEx}+${perEx})", euroAll, onProgress))
+            if (BenchSection.NCNN_PARALLEL in enabledSections) {
+                for (t in listOf(2, 3, 4)) {
+                    val perEx = maxOf(1, t / 2)
+                    runGuardedStep(
+                        stepId = "paddle_ncnn_parallel_${t}t",
+                        section = BenchSection.NCNN_PARALLEL.label,
+                        engine = "Paddle NCNN 2x parallel",
+                        threads = "${t}t (${perEx}+${perEx})",
+                        formatChunk = { formatEngineChunk(it) },
+                    ) { onPage ->
+                        onProgress("Running Paddle NCNN 2x parallel (${t}t: det=${t}t, rec=${perEx}+${perEx}) on ${euroAll.size} European pages...")
+                        runPaddleNcnnBench(context, t, 2, "Paddle NCNN 2x parallel (${t}t: ${perEx}+${perEx})", euroAll, ncnnWarnings, onProgress, onPage)
+                    }?.let { paddleNcnnRows.add(it) }
+                }
             }
         }
 
         // =========================================================================
         // 3. Leaking engines LAST: ML Kit -> DSM-style -> LODE -> Engine-Switch -> :ocr isolation
         // =========================================================================
-        onProgress("Running official ML Kit (Latin) on ${euroAll.size} European pages...")
-        val mlKitRow = runMlKitBench(context, euroAll, onProgress)
+        val mlKitRow = if (BenchSection.MLKIT in enabledSections) {
+            runGuardedStep(
+                stepId = "mlkit_latin",
+                section = BenchSection.MLKIT.label,
+                engine = "ML Kit (Latin)",
+                threads = "internal",
+                formatChunk = { formatEngineChunk(it) },
+            ) { onPage ->
+                onProgress("Running official ML Kit (Latin) on ${euroAll.size} European pages...")
+                runMlKitBench(context, euroAll, onProgress, onPage)
+            }
+        } else null
 
-        var dsmRow: EngineCompareRow? = null
-        if (paddleReady) {
-            onProgress("Running DSM-style (ML Kit Latn + Paddle 3t Cyrl/Grek)...")
-            dsmRow = runDsmStyleBench(context, euroLatn, euroCyrl + euroGrek, onProgress)
-        }
+        val dsmRow = if (paddleReady && BenchSection.DSM in enabledSections) {
+            runGuardedStep(
+                stepId = "dsm_style",
+                section = BenchSection.DSM.label,
+                engine = "DSM-style",
+                threads = "ML Kit + Paddle 3t",
+                formatChunk = { formatEngineChunk(it) },
+            ) { onPage ->
+                onProgress("Running DSM-style (ML Kit Latn + Paddle 3t Cyrl/Grek)...")
+                runDsmStyleBench(context, euroLatn, euroCyrl + euroGrek, onProgress, onPage)
+            }
+        } else null
 
         val lodeDiags = ArrayList<LodePageDiag>()
-        val lodeRow = if (LodeBenchEngine(context).isInstalled()) {
-            onProgress("Running imported LODE on ${euroAll.size} European pages...")
-            runLodeBench(context, euroAll, lodeDiags, onProgress)
-        } else {
-            null
-        }
+        val lodeRow = if (BenchSection.LODE in enabledSections && LodeBenchEngine(context).isInstalled()) {
+            runGuardedStep(
+                stepId = "lode_imported",
+                section = BenchSection.LODE.label,
+                engine = "LODE",
+                threads = "internal",
+                formatChunk = { row -> row?.let { formatEngineChunk(it) } ?: "- **LODE:** init failed\n" },
+            ) { onPage ->
+                onProgress("Running imported LODE on ${euroAll.size} European pages...")
+                runLodeBench(context, euroAll, lodeDiags, onProgress, onPage)
+            }
+        } else null
 
         val switchPages = euroLatn.take(2)
         val hasAnySecondary = paddleReady || indraReady || paddleNcnnReady
-        val switchCloseAll = if (hasAnySecondary && switchPages.size >= 2) {
-            onProgress("Running Engine-Switch test (close all + purge)...")
-            runEngineSwitchTest(context, modelDir, autoThreads, switchPages, paddleReady, indraReady, paddleNcnnReady, keepMlKitOpen = false)
-        } else {
-            emptyList()
-        }
-        val switchKeepMlKit = if (hasAnySecondary && switchPages.size >= 2) {
-            onProgress("Running Engine-Switch test (ML Kit kept open/cached)...")
-            runEngineSwitchTest(context, modelDir, autoThreads, switchPages, paddleReady, indraReady, paddleNcnnReady, keepMlKitOpen = true)
-        } else {
-            emptyList()
-        }
+        val switchCloseAll = if (BenchSection.ENGINE_SWITCH in enabledSections && screenAiLoaded && hasAnySecondary && switchPages.size >= 2) {
+            runGuardedStep(
+                stepId = "engine_switch_close_all",
+                section = BenchSection.ENGINE_SWITCH.label,
+                engine = "Engine-Switch (close all)",
+                threads = "${autoThreads}t",
+                formatChunk = { steps -> "- **Engine-Switch (close all):** ${steps.size} steps completed\n" },
+            ) {
+                onProgress("Running Engine-Switch test (close all + purge)...")
+                runEngineSwitchTest(context, modelDir, autoThreads, switchPages, paddleReady, indraReady, paddleNcnnReady, keepMlKitOpen = false)
+            }.orEmpty()
+        } else emptyList()
 
-        onProgress("Running :ocr isolated process test...")
-        val isoPage = euroLatn.firstOrNull() ?: allPages.first()
-        val isolation = runIsolationTest(context, modelDir, isoPage)
+        val switchKeepMlKit = if (BenchSection.ENGINE_SWITCH in enabledSections && screenAiLoaded && hasAnySecondary && switchPages.size >= 2) {
+            runGuardedStep(
+                stepId = "engine_switch_keep_mlkit",
+                section = BenchSection.ENGINE_SWITCH.label,
+                engine = "Engine-Switch (keep ML Kit)",
+                threads = "${autoThreads}t",
+                formatChunk = { steps -> "- **Engine-Switch (keep ML Kit):** ${steps.size} steps completed\n" },
+            ) {
+                onProgress("Running Engine-Switch test (ML Kit kept open/cached)...")
+                runEngineSwitchTest(context, modelDir, autoThreads, switchPages, paddleReady, indraReady, paddleNcnnReady, keepMlKitOpen = true)
+            }.orEmpty()
+        } else emptyList()
 
-        return formatFullReport(
+        val isolation = if (BenchSection.ISOLATION in enabledSections && screenAiLoaded) {
+            runGuardedStep(
+                stepId = "ocr_isolation",
+                section = BenchSection.ISOLATION.label,
+                engine = ":ocr isolation",
+                threads = "2t",
+                formatChunk = { iso ->
+                    if (iso.error != null) "- **:ocr isolation:** error=`${iso.error}`\n"
+                    else String.format(Locale.US, "- **:ocr isolation:** main %.1f -> %.1f -> %.1f MB, child %.1f MB\n", iso.mainBefore.pssMb(), iso.mainDuring.pssMb(), iso.mainAfter.pssMb(), iso.childPssKb / 1024.0)
+                },
+            ) {
+                onProgress("Running :ocr isolated process test...")
+                val isoPage = euroLatn.firstOrNull() ?: allPages.first()
+                runIsolationTest(context, modelDir, isoPage)
+            }
+        } else null
+
+        val summaryReport = formatFullReport(
             device = device,
             libVer = libVer,
             manifest = modelManifest,
@@ -376,7 +636,19 @@ object BenchRunner {
             switchCloseAll = switchCloseAll,
             switchKeepMlKit = switchKeepMlKit,
             isolation = isolation,
+            crashedSteps = ckpt.crashedSteps,
+            failedSteps = failedSteps,
+            ncnnWarnings = ncnnWarnings,
         )
+
+        val finalReport = if (resume) {
+            val prior = BenchCheckpoint.readPartialResults(context)
+            "$summaryReport\n\n---\n\n### Incremental Partial Log (including pre-resume steps)\n$prior"
+        } else {
+            summaryReport
+        }
+        BenchCheckpoint.markFinished(context, ckpt, finalReport)
+        return finalReport
     }
 
     private suspend fun runCorrectnessPass(
@@ -384,6 +656,7 @@ object BenchRunner {
         modelDir: String,
         installed: Set<String>,
         correctnessPages: List<BenchPage>,
+        onPage: (Int) -> Unit = {},
     ): Pair<Int, Int> {
         ScreenAiNative.nativeUninit()
         ScreenAiNative.nativeMalloptPurge()
@@ -406,7 +679,8 @@ object BenchRunner {
         var macMatches = 0
         var linuxMatches = 0
         try {
-            for (page in correctnessPages) {
+            for ((idx, page) in correctnessPages.withIndex()) {
+                onPage(idx)
                 val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
                 val rgba = ScreenAiNative.bitmapToRgbaBytes(bmp)
                 val w = bmp.width
@@ -437,6 +711,7 @@ object BenchRunner {
         perfCores: Int,
         euroAll: List<BenchPage>,
         onProgress: (String) -> Unit,
+        onPage: (Int) -> Unit = {},
     ): Pair<EngineCompareRow, Map<String, Double>> {
         ScreenAiNative.nativeUninit()
         ScreenAiNative.nativeMalloptPurge()
@@ -498,6 +773,7 @@ object BenchRunner {
 
             try {
                 for (page in pages) {
+                    onPage(globalIdx)
                     val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
                     val rgba = ScreenAiNative.bitmapToRgbaBytes(bmp)
                     val w = bmp.width
@@ -559,6 +835,7 @@ object BenchRunner {
         perfCores: Int,
         euroAll: List<BenchPage>,
         onProgress: (String) -> Unit,
+        onPage: (Int) -> Unit = {},
     ): EngineCompareRow {
         ScreenAiNative.nativeUninit()
         ScreenAiNative.nativeMalloptPurge()
@@ -597,6 +874,7 @@ object BenchRunner {
         val perLangLine = LinkedHashMap<String, MutableList<Double>>()
         try {
             for ((i, page) in euroAll.withIndex()) {
+                onPage(i)
                 val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
                 val rgba = ScreenAiNative.bitmapToRgbaBytes(bmp)
                 val w = bmp.width
@@ -655,12 +933,14 @@ object BenchRunner {
         batched: Boolean,
         useXnnpack: Boolean,
         onProgress: (String) -> Unit,
+        onPage: (Int) -> Unit = {},
+        warningsOut: MutableList<String>? = null,
     ): EngineCompareRow {
         System.gc()
         delay(150)
         val pssStart = MemoryMetrics.sampleSelf()
 
-        val engine = PaddleOnnxEngine(context, intraThreads, batched = batched, useXnnpack = useXnnpack)
+                val engine = PaddleOnnxEngine(context, intraThreads, batched = batched, useXnnpack = useXnnpack)
         val firstScript = pages.firstOrNull()?.script ?: "Latn"
         val tInit0 = System.nanoTime()
         engine.initForScript(firstScript)
@@ -688,6 +968,7 @@ object BenchRunner {
         val perLangLine = LinkedHashMap<String, MutableList<Double>>()
         try {
             for ((i, page) in pages.withIndex()) {
+                onPage(i)
                 val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
                 val t0 = System.nanoTime()
                 val res = try {
@@ -703,6 +984,9 @@ object BenchRunner {
                 recInfTimes.add(res.recInfMs)
                 recPostTimes.add(res.recPostMs)
                 infOnlyTimes.add(res.infOnlyMs)
+                if (res.warning != null) {
+                    warningsOut?.add("$label [${page.file}]: ${res.warning}")
+                }
 
                 val s = MemoryMetrics.sampleSelf()
                 if (i == 0) pssFirst = s
@@ -763,7 +1047,9 @@ object BenchRunner {
         parallelExtractors: Int,
         label: String,
         pages: List<BenchPage>,
+        warningsOut: MutableList<String>,
         onProgress: (String) -> Unit,
+        onPage: (Int) -> Unit = {},
     ): EngineCompareRow {
         System.gc()
         delay(150)
@@ -797,6 +1083,7 @@ object BenchRunner {
         val perLangLine = LinkedHashMap<String, MutableList<Double>>()
         try {
             for ((i, page) in pages.withIndex()) {
+                onPage(i)
                 val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
                 val t0 = System.nanoTime()
                 val res = try {
@@ -812,6 +1099,9 @@ object BenchRunner {
                 recInfTimes.add(res.recInfMs)
                 recPostTimes.add(res.recPostMs)
                 infOnlyTimes.add(res.infOnlyMs)
+                if (res.warning != null) {
+                    warningsOut?.add("$label [${page.file}]: ${res.warning}")
+                }
 
                 val s = MemoryMetrics.sampleSelf()
                 if (i == 0) pssFirst = s
@@ -877,6 +1167,7 @@ object BenchRunner {
         latnPages: List<BenchPage>,
         nonLatnPages: List<BenchPage>,
         onProgress: (String) -> Unit,
+        onPage: (Int) -> Unit = {},
     ): EngineCompareRow {
         System.gc()
         delay(150)
@@ -905,6 +1196,7 @@ object BenchRunner {
 
         try {
             for ((i, page) in latnPages.withIndex()) {
+                onPage(i)
                 val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
                 val t0 = System.nanoTime()
                 val lines = try { mlKit.recognize(bmp) } finally { bmp.recycle() }
@@ -922,6 +1214,7 @@ object BenchRunner {
             mlKit.closeAndPurge()
 
             for ((j, page) in nonLatnPages.withIndex()) {
+                onPage(latnPages.size + j)
                 val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
                 val t0 = System.nanoTime()
                 val lines = try { paddle.recognize(bmp, page.script) } finally { bmp.recycle() }
@@ -973,6 +1266,7 @@ object BenchRunner {
         pages: List<BenchPage>,
         diagOut: MutableList<IndraPageDiag>?,
         onProgress: (String) -> Unit,
+        onPage: (Int) -> Unit = {},
     ): EngineCompareRow {
         System.gc()
         delay(150)
@@ -1005,6 +1299,7 @@ object BenchRunner {
         val perLangLine = LinkedHashMap<String, MutableList<Double>>()
         try {
             for ((i, page) in pages.withIndex()) {
+                onPage(i)
                 val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
                 val t0 = System.nanoTime()
                 val res = try {
@@ -1262,6 +1557,7 @@ object BenchRunner {
         cfg: BenchConfig,
         pages: List<BenchPage>,
         onProgress: (String) -> Unit,
+        onPage: (Int) -> Unit = {},
     ): ConfigResult {
         ScreenAiNative.nativeUninit()
         ScreenAiNative.nativeMalloptPurge()
@@ -1301,6 +1597,7 @@ object BenchRunner {
 
         try {
             for ((i, page) in pages.withIndex()) {
+                onPage(i)
                 val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
                 val rgba = ScreenAiNative.bitmapToRgbaBytes(bmp)
                 val w = bmp.width
@@ -1380,6 +1677,7 @@ object BenchRunner {
         context: Context,
         pages: List<BenchPage>,
         onProgress: (String) -> Unit,
+        onPage: (Int) -> Unit = {},
     ): EngineCompareRow {
         System.gc()
         delay(150)
@@ -1406,6 +1704,7 @@ object BenchRunner {
         val perLangLine = LinkedHashMap<String, MutableList<Double>>()
         try {
             for ((i, page) in pages.withIndex()) {
+                onPage(i)
                 val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
                 val t0 = System.nanoTime()
                 val lines = try {
@@ -1459,6 +1758,7 @@ object BenchRunner {
         pages: List<BenchPage>,
         diagOut: MutableList<LodePageDiag>,
         onProgress: (String) -> Unit,
+        onPage: (Int) -> Unit = {},
     ): EngineCompareRow? {
         val lode = LodeBenchEngine(context)
         if (!lode.isInstalled()) return null
@@ -1489,6 +1789,7 @@ object BenchRunner {
         val perLangLine = LinkedHashMap<String, MutableList<Double>>()
         try {
             for ((i, page) in pages.withIndex()) {
+                onPage(i)
                 val bmp = decodeAssetBitmap(context, "bench_pages/${page.file}")
                 val t0 = System.nanoTime()
                 val parsed = try {
@@ -1648,16 +1949,19 @@ object BenchRunner {
         hasMacHashes: Boolean,
         latinResults: List<ConfigResult>,
         jaResults: List<ConfigResult>,
-        allowlistCompare: AllowlistCompareResult,
+        allowlistCompare: AllowlistCompareResult?,
         engines: List<EngineCompareRow>,
         xnnpackNote: String?,
         indraDiags: List<IndraPageDiag>,
         lodeDiags: List<LodePageDiag>,
         switchCloseAll: List<EngineSwitchStep>,
         switchKeepMlKit: List<EngineSwitchStep>,
-        isolation: IsolationResult,
+        isolation: IsolationResult?,
+        crashedSteps: Map<String, String>,
+        failedSteps: Map<String, String>,
+        ncnnWarnings: List<String>,
     ): String = buildString {
-        appendLine("## ScreenAI × Paddle ORT × Paddle NCNN × IndraOCR × ML Kit × LODE Android Bench Report (v4)")
+        appendLine("## ScreenAI × Paddle ORT × Paddle NCNN × IndraOCR × ML Kit × LODE Android Bench Report (v4.1)")
         appendLine("- **Device:** ${device.formatLine()}")
         appendLine("- **CPU topology:** ${device.cpu.formatLine()}")
         appendLine("- **ScreenAI lib:** `$libVer` (`arm64-v8a`), CIPD `${manifest.cipdPackage}` @ `${manifest.cipdVersion}` (`${manifest.cipdInstance}`)")
@@ -1667,6 +1971,27 @@ object BenchRunner {
         appendLine("- **ORT/NCNN parity:** Paddle ORT & Paddle NCNN share identical C++ pre/post (`ppocr_common.cpp`, `detMaxSide=960`, `recHeight=48`). ORT runs both unbatched (1 line/run, parity with NCNN) and Lookitan-style batched (narrowest-first, <=16 lines, <=12000 cols). Both Paddle ORT and IndraOCR set `memory.enable_memory_arena_shrinkage = \"cpu:0\"` on every `session.run`.")
         if (xnnpackNote != null) {
             appendLine("- **XNNPACK EP note:** $xnnpackNote")
+        }
+        if (crashedSteps.isNotEmpty()) {
+            appendLine()
+            appendLine("### CRASHED Steps (skipped on Resume)")
+            for ((k, v) in crashedSteps) {
+                appendLine("- **CRASHED** `$k`: $v")
+            }
+        }
+        if (failedSteps.isNotEmpty()) {
+            appendLine()
+            appendLine("### FAILED Steps (caught Java exception/OOM)")
+            for ((k, v) in failedSteps) {
+                appendLine("- **FAILED** `$k`: $v")
+            }
+        }
+        if (ncnnWarnings.isNotEmpty()) {
+            appendLine()
+            appendLine("### NCNN Output Layout Warnings")
+            for (w in ncnnWarnings.distinct().take(20)) {
+                appendLine("- $w")
+            }
         }
         if (hasMacHashes) {
             appendLine("- **Correctness (separate pass, $correctnessTotal pages):** `$linuxMatches/$correctnessTotal` byte-identical to `linux-arm64`, `$macMatches/$correctnessTotal` to `mac-arm64`")
@@ -1763,24 +2088,26 @@ object BenchRunner {
         }
         appendLine()
 
-        appendLine("### Download != Load (`SCREENAI_ENABLED_SCRIPTS`, ${allowlistCompare.installedCount} secondary packs on disk, 50 ms sampler)")
-        appendLine(
-            String.format(
-                Locale.US,
-                "- **All downloaded enabled:** Peak PSS **%.1f MB**, mean CER **%.2f%%**",
-                allowlistCompare.allEnabledPeakPssMb, allowlistCompare.allEnabledMeanCerPct,
+        if (allowlistCompare != null) {
+            appendLine("### Download != Load (`SCREENAI_ENABLED_SCRIPTS`, ${allowlistCompare.installedCount} secondary packs on disk, 50 ms sampler)")
+            appendLine(
+                String.format(
+                    Locale.US,
+                    "- **All downloaded enabled:** Peak PSS **%.1f MB**, mean CER **%.2f%%**",
+                    allowlistCompare.allEnabledPeakPssMb, allowlistCompare.allEnabledMeanCerPct,
+                )
             )
-        )
-        val perGroup = listOf("Latn", "Cyrl", "Grek")
-            .mapNotNull { g -> allowlistCompare.scopedPeakByScriptMb[g]?.let { "$g ${"%.1f".format(Locale.US, it)} MB" } }
-            .joinToString(", ")
-        appendLine(
-            String.format(
-                Locale.US,
-                "- **Scoped per page script:** Peak PSS **%.1f MB** (%s), mean CER **%.2f%%**",
-                allowlistCompare.scopedPeakPssMb, perGroup, allowlistCompare.scopedMeanCerPct,
+            val perGroup = listOf("Latn", "Cyrl", "Grek")
+                .mapNotNull { g -> allowlistCompare.scopedPeakByScriptMb[g]?.let { "$g ${"%.1f".format(Locale.US, it)} MB" } }
+                .joinToString(", ")
+            appendLine(
+                String.format(
+                    Locale.US,
+                    "- **Scoped per page script:** Peak PSS **%.1f MB** (%s), mean CER **%.2f%%**",
+                    allowlistCompare.scopedPeakPssMb, perGroup, allowlistCompare.scopedMeanCerPct,
+                )
             )
-        )
+        }
 
         if (switchCloseAll.isNotEmpty()) {
             appendLine()
@@ -1853,26 +2180,28 @@ object BenchRunner {
             }
         }
 
-        appendLine()
-        appendLine("### Process Isolation (`android:process=\":ocr\"`)")
-        if (isolation.error != null) {
-            appendLine("- **Error:** `${isolation.error}`")
-        } else {
-            appendLine(
-                String.format(
-                    Locale.US,
-                    "- Main process PSS: before **%.1f MB** -> during **%.1f MB** -> after kill **%.1f MB**",
-                    isolation.mainBefore.pssMb(), isolation.mainDuring.pssMb(), isolation.mainAfter.pssMb(),
+        if (isolation != null) {
+            appendLine()
+            appendLine("### Process Isolation (`android:process=\":ocr\"`)")
+            if (isolation.error != null) {
+                appendLine("- **Error:** `${isolation.error}`")
+            } else {
+                appendLine(
+                    String.format(
+                        Locale.US,
+                        "- Main process PSS: before **%.1f MB** -> during **%.1f MB** -> after kill **%.1f MB**",
+                        isolation.mainBefore.pssMb(), isolation.mainDuring.pssMb(), isolation.mainAfter.pssMb(),
+                    )
                 )
-            )
-            appendLine(
-                String.format(
-                    Locale.US,
-                    "- Child `:ocr`: PSS **%.1f MB** (natHeap %.1f MB), init %.0f ms, 1 page %.0f ms, linux-arm64 match=%s",
-                    isolation.childPssKb / 1024.0, isolation.childNativeHeapKb / 1024.0,
-                    isolation.childInitMs, isolation.childOcrMs, isolation.childMatchedLinux,
+                appendLine(
+                    String.format(
+                        Locale.US,
+                        "- Child `:ocr`: PSS **%.1f MB** (natHeap %.1f MB), init %.0f ms, 1 page %.0f ms, linux-arm64 match=%s",
+                        isolation.childPssKb / 1024.0, isolation.childNativeHeapKb / 1024.0,
+                        isolation.childInitMs, isolation.childOcrMs, isolation.childMatchedLinux,
+                    )
                 )
-            )
+            }
         }
     }
 }

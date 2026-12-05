@@ -14,6 +14,7 @@ data class StageTimedResult(
     val recPostMs: Double,
     val adaptiveFired: Boolean = false,
     val adaptiveSide: Int = 0,
+    val warning: String? = null,
 ) {
     val infOnlyMs: Double get() = detInfMs + recInfMs
     val totalMs: Double get() = preMs + detInfMs + detPostMs + recInfMs + recPostMs
@@ -103,5 +104,6 @@ object PpocrNative {
         dict: Array<String>,
         parallelExtractors: Int,
         stageMs: DoubleArray,
+        mismatchOut: Array<String?>,
     ): Array<String>
 }

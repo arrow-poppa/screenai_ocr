@@ -9,6 +9,8 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -32,6 +34,8 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var tvDevice: TextView
     private lateinit var tvStatus: TextView
+    private lateinit var tvForensicsBanner: TextView
+    private lateinit var llSections: LinearLayout
     private lateinit var llScripts: LinearLayout
     private lateinit var etResults: EditText
     private lateinit var btnDownloadSelected: Button
@@ -41,10 +45,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnDownloadPaddleNcnn: Button
     private lateinit var btnDownloadIndra: Button
     private lateinit var btnRunAll: Button
+    private lateinit var btnResume: Button
     private lateinit var btnCopy: Button
+    private lateinit var btnCopyPartial: Button
+    private lateinit var btnCopyCrash: Button
     private lateinit var btnImportLode: Button
     private lateinit var btnGalleryCompare: Button
 
+    private val sectionCheckboxes = LinkedHashMap<BenchSection, CheckBox>()
     private val scriptCheckboxes = LinkedHashMap<String, CheckBox>()
     private var manifest: ModelManifest? = null
     private var busy = false
@@ -63,6 +71,8 @@ class MainActivity : AppCompatActivity() {
 
         tvDevice = findViewById(R.id.tvDevice)
         tvStatus = findViewById(R.id.tvStatus)
+        tvForensicsBanner = findViewById(R.id.tvForensicsBanner)
+        llSections = findViewById(R.id.llSections)
         llScripts = findViewById(R.id.llScripts)
         etResults = findViewById(R.id.etResults)
         btnDownloadSelected = findViewById(R.id.btnDownloadSelected)
@@ -72,14 +82,19 @@ class MainActivity : AppCompatActivity() {
         btnDownloadPaddleNcnn = findViewById(R.id.btnDownloadPaddleNcnn)
         btnDownloadIndra = findViewById(R.id.btnDownloadIndra)
         btnRunAll = findViewById(R.id.btnRunAll)
+        btnResume = findViewById(R.id.btnResume)
         btnCopy = findViewById(R.id.btnCopy)
+        btnCopyPartial = findViewById(R.id.btnCopyPartial)
+        btnCopyCrash = findViewById(R.id.btnCopyCrash)
         btnImportLode = findViewById(R.id.btnImportLode)
         btnGalleryCompare = findViewById(R.id.btnGalleryCompare)
 
         tvDevice.text = MemoryMetrics.deviceSummary(this).formatLine()
         manifest = try { CipdRangeDownloader.loadManifest(this) } catch (_: Exception) { null }
+        buildSectionCheckboxes()
         buildScriptCheckboxes()
         refreshStatus()
+        loadStartupForensics()
 
         btnDownloadSelected.setOnClickListener {
             val selected = scriptCheckboxes.filterValues { it.isChecked }.keys
@@ -94,8 +109,11 @@ class MainActivity : AppCompatActivity() {
         btnDownloadPaddle.setOnClickListener { downloadPaddleModels() }
         btnDownloadPaddleNcnn.setOnClickListener { downloadPaddleNcnnModels() }
         btnDownloadIndra.setOnClickListener { confirmAndDownloadIndraModels() }
-        btnRunAll.setOnClickListener { runAllBenchmarks() }
-        btnCopy.setOnClickListener { copyResults() }
+        btnRunAll.setOnClickListener { runAllBenchmarks(resume = false) }
+        btnResume.setOnClickListener { runAllBenchmarks(resume = true) }
+        btnCopy.setOnClickListener { copyTextToClipboard("ScreenAI Bench Results", etResults.text.toString()) }
+        btnCopyPartial.setOnClickListener { copyPartialResults() }
+        btnCopyCrash.setOnClickListener { copyCrashReport() }
         btnImportLode.setOnClickListener {
             pickLodeZip.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
         }
@@ -109,6 +127,26 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun buildSectionCheckboxes() {
+        llSections.removeAllViews()
+        sectionCheckboxes.clear()
+        val hdr = TextView(this).apply {
+            text = "Sections (default all on):"
+            textSize = 10f
+            setPadding(2, 1, 2, 1)
+        }
+        llSections.addView(hdr)
+        for (sec in BenchSection.values()) {
+            val cb = CheckBox(this).apply {
+                text = sec.label
+                textSize = 10f
+                isChecked = true
+            }
+            llSections.addView(cb)
+            sectionCheckboxes[sec] = cb
+        }
+    }
+
     private fun buildScriptCheckboxes() {
         llScripts.removeAllViews()
         scriptCheckboxes.clear()
@@ -117,9 +155,9 @@ class MainActivity : AppCompatActivity() {
         val baseRow = TextView(this).apply {
             val mb = m.base.totalBytes / 1048576.0
             val state = if (CipdRangeDownloader.isBasePresent(this@MainActivity)) "OK" else "missing"
-            text = String.format(Locale.US, "[x] Base / Latin (required) — %.2f MiB [%s]", mb, state)
-            textSize = 11f
-            setPadding(4, 2, 4, 2)
+            text = String.format(Locale.US, "[x] Base/Latin — %.1f MiB [%s]", mb, state)
+            textSize = 10f
+            setPadding(2, 1, 2, 1)
         }
         llScripts.addView(baseRow)
 
@@ -134,16 +172,16 @@ class MainActivity : AppCompatActivity() {
             val mb = pack.totalBytes / 1048576.0
             val isInst = key in installed
             val cb = CheckBox(this).apply {
-                text = String.format(Locale.US, "%s (%.2f MiB)%s", key, mb, if (isInst) " [OK]" else "")
-                textSize = 11f
+                text = String.format(Locale.US, "%s (%.1fM)%s", key, mb, if (isInst) " [OK]" else "")
+                textSize = 10f
                 isChecked = key in defaultChecked || isInst
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             val delBtn = Button(this).apply {
                 text = "Del"
-                textSize = 10f
+                textSize = 9f
                 isEnabled = isInst
-                setPadding(8, 0, 8, 0)
+                setPadding(6, 0, 6, 0)
                 setOnClickListener { deleteSingleScript(key) }
             }
             row.addView(cb)
@@ -153,11 +191,62 @@ class MainActivity : AppCompatActivity() {
         }
 
         val allMb = m.allUniqueTotalBytes / 1048576.0
-        btnDownloadAll.text = String.format(Locale.US, "All (%.1f MiB)", allMb)
+        btnDownloadAll.text = String.format(Locale.US, "All (%.1fM)", allMb)
     }
+
+    private fun loadStartupForensics() {
+        uiScope.launch {
+            val (banner, initialReport, canResume, hasPartial) = withContext(Dispatchers.IO) {
+                val ckpt = BenchCheckpoint.loadState(this@MainActivity)
+                val stopped = ckpt != null && ckpt.inProgress
+                val hasCrash = CrashForensics.hasNotableExit(this@MainActivity)
+                val bannerLines = ArrayList<String>()
+                if (stopped) {
+                    bannerLines.add("Previous run stopped during: ${ckpt!!.markerSummary()}")
+                }
+                if (hasCrash) {
+                    bannerLines.add("Last exit: ${CrashForensics.latestExitSummary(this@MainActivity)}")
+                }
+                val reportText = if (stopped || hasCrash) {
+                    buildString {
+                        append(CrashForensics.buildCrashReport(this@MainActivity))
+                        val partial = BenchCheckpoint.readPartialResults(this@MainActivity)
+                        if (partial.isNotBlank()) {
+                            appendLine()
+                            appendLine("---")
+                            appendLine()
+                            appendLine("## Partial Results From Previous Run")
+                            append(partial)
+                        }
+                    }
+                } else {
+                    ""
+                }
+                Quad(bannerLines.joinToString("\n"), reportText, stopped, BenchCheckpoint.hasPartialResults(this@MainActivity))
+            }
+            if (banner.isNotEmpty()) {
+                tvForensicsBanner.text = banner
+                tvForensicsBanner.visibility = View.VISIBLE
+            } else {
+                tvForensicsBanner.visibility = View.GONE
+            }
+            if (initialReport.isNotEmpty() && etResults.text.isNullOrBlank()) {
+                etResults.setText(initialReport)
+            }
+            btnResume.isEnabled = !busy && canResume
+            btnCopyPartial.isEnabled = hasPartial
+        }
+    }
+
+    private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
     private fun setBusy(isBusy: Boolean, status: String? = null) {
         busy = isBusy
+        if (isBusy) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
         btnDownloadSelected.isEnabled = !isBusy
         btnDownloadAll.isEnabled = !isBusy
         btnDeleteAll.isEnabled = !isBusy
@@ -165,6 +254,8 @@ class MainActivity : AppCompatActivity() {
         btnDownloadPaddleNcnn.isEnabled = !isBusy
         btnDownloadIndra.isEnabled = !isBusy
         btnRunAll.isEnabled = !isBusy
+        btnResume.isEnabled = !isBusy && (BenchCheckpoint.loadState(this)?.inProgress == true)
+        btnCopyPartial.isEnabled = BenchCheckpoint.hasPartialResults(this)
         btnImportLode.isEnabled = !isBusy
         btnGalleryCompare.isEnabled = !isBusy
         if (status != null) tvStatus.text = status
@@ -297,43 +388,66 @@ class MainActivity : AppCompatActivity() {
 
     private fun deleteSingleScript(scriptKey: String) {
         if (busy) return
-        ScreenAiNative.nativeUninit()
-        ScreenAiNative.nativeMalloptPurge()
-        val deleted = CipdRangeDownloader.deleteScripts(this, setOf(scriptKey))
-        buildScriptCheckboxes()
-        refreshStatus()
-        Toast.makeText(this, "Deleted $scriptKey ($deleted files)", Toast.LENGTH_SHORT).show()
+        setBusy(true, "Deleting $scriptKey...")
+        uiScope.launch {
+            val deleted = withContext(Dispatchers.IO) {
+                ScreenAiNative.nativeUninit()
+                ScreenAiNative.nativeMalloptPurge()
+                CipdRangeDownloader.deleteScripts(this@MainActivity, setOf(scriptKey))
+            }
+            buildScriptCheckboxes()
+            refreshStatus()
+            setBusy(false)
+            Toast.makeText(this@MainActivity, "Deleted $scriptKey ($deleted files)", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun deleteAllModels() {
         if (busy) return
-        ScreenAiNative.nativeUninit()
-        ScreenAiNative.nativeMalloptPurge()
-        CipdRangeDownloader.deleteAllModels(this)
-        PaddleModelDownloader.deleteModels(this)
-        PaddleNcnnDownloader.deleteModels(this)
-        IndraModelDownloader.deleteModels(this)
-        LodeBenchEngine(this).deleteModels()
-        buildScriptCheckboxes()
-        refreshStatus()
-        Toast.makeText(this, "Deleted all local models", Toast.LENGTH_SHORT).show()
+        setBusy(true, "Deleting all local models...")
+        uiScope.launch {
+            withContext(Dispatchers.IO) {
+                ScreenAiNative.nativeUninit()
+                ScreenAiNative.nativeMalloptPurge()
+                CipdRangeDownloader.deleteAllModels(this@MainActivity)
+                PaddleModelDownloader.deleteModels(this@MainActivity)
+                PaddleNcnnDownloader.deleteModels(this@MainActivity)
+                IndraModelDownloader.deleteModels(this@MainActivity)
+                LodeBenchEngine(this@MainActivity).deleteModels()
+            }
+            buildScriptCheckboxes()
+            refreshStatus()
+            setBusy(false)
+            Toast.makeText(this@MainActivity, "Deleted all local models", Toast.LENGTH_SHORT).show()
+        }
     }
 
-    private fun runAllBenchmarks() {
+    private fun runAllBenchmarks(resume: Boolean) {
         if (busy) return
-        if (!CipdRangeDownloader.isBasePresent(this)) {
-            Toast.makeText(this, "Download ScreenAI models first", Toast.LENGTH_SHORT).show()
+        val enabled = sectionCheckboxes.filterValues { it.isChecked }.keys
+        if (enabled.isEmpty()) {
+            Toast.makeText(this, "Enable at least one section", Toast.LENGTH_SHORT).show()
             return
         }
-        setBusy(true, "Running ScreenAI × ML Kit × LODE benchmark suite...")
+        if (BenchSection.SCREENAI in enabled && !CipdRangeDownloader.isBasePresent(this)) {
+            Toast.makeText(this, "Download ScreenAI models first (or uncheck ScreenAI)", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val modeLabel = if (resume) "Resuming benchmark suite (skipping completed & crashed step)..." else "Running benchmark suite (${enabled.size} sections)..."
+        setBusy(true, modeLabel)
         uiScope.launch {
             try {
                 val report = withContext(Dispatchers.IO) {
-                    BenchRunner.runAll(this@MainActivity) { msg ->
+                    BenchRunner.runAll(
+                        context = this@MainActivity,
+                        enabledSections = enabled,
+                        resume = resume,
+                    ) { msg ->
                         runOnUiThread { tvStatus.text = msg }
                     }
                 }
                 etResults.setText(report)
+                tvForensicsBanner.visibility = View.GONE
                 setBusy(false, "Done! Tap 'Copy results' to copy the Markdown report.")
             } catch (t: Throwable) {
                 etResults.setText("Benchmark failed:\n${t.stackTraceToString()}")
@@ -435,14 +549,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun copyResults() {
-        val text = etResults.text.toString()
+    private fun copyPartialResults() {
+        uiScope.launch {
+            val text = withContext(Dispatchers.IO) { BenchCheckpoint.readPartialResults(this@MainActivity) }
+            if (text.isBlank()) {
+                Toast.makeText(this@MainActivity, "No partial results saved yet", Toast.LENGTH_SHORT).show()
+            } else {
+                etResults.setText(text)
+                copyTextToClipboard("ScreenAI Bench Partial Results", text)
+            }
+        }
+    }
+
+    private fun copyCrashReport() {
+        uiScope.launch {
+            val text = withContext(Dispatchers.IO) { CrashForensics.buildCrashReport(this@MainActivity) }
+            etResults.setText(text)
+            copyTextToClipboard("ScreenAI Bench Crash Report", text)
+        }
+    }
+
+    private fun copyTextToClipboard(label: String, text: String) {
         if (text.isBlank()) {
-            Toast.makeText(this, "No results to copy yet", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Nothing to copy yet", Toast.LENGTH_SHORT).show()
             return
         }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("ScreenAI Bench Results", text))
-        Toast.makeText(this, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        Toast.makeText(this, "Copied $label to clipboard", Toast.LENGTH_SHORT).show()
     }
 }

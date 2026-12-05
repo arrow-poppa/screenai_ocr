@@ -180,12 +180,22 @@ std::vector<DetBox> PostprocessDetDb(const float* prob_map, int map_w, int map_h
 void PrepareRecCrop(const uint8_t* rgba, int orig_w, int orig_h, const DetBox& box,
                     int target_h, int max_w, const float mean[3], const float std[3], bool bgr,
                     std::vector<float>* out_nchw, int* out_w) {
-  const int x0 = ClampInt(box.x0, 0, orig_w - 1);
-  const int y0 = ClampInt(box.y0, 0, orig_h - 1);
-  const int x1 = ClampInt(box.x1, x0 + 1, orig_w);
-  const int y1 = ClampInt(box.y1, y0 + 1, orig_h);
-  const int cw = std::max(1, x1 - x0);
-  const int ch = std::max(1, y1 - y0);
+  if (!rgba || orig_w <= 0 || orig_h <= 0 || target_h <= 0 || max_w <= 0) {
+    out_nchw->clear();
+    *out_w = 0;
+    return;
+  }
+  const int x0 = ClampInt(box.x0, 0, orig_w);
+  const int y0 = ClampInt(box.y0, 0, orig_h);
+  const int x1 = ClampInt(box.x1, 0, orig_w);
+  const int y1 = ClampInt(box.y1, 0, orig_h);
+  if (x1 <= x0 || y1 <= y0) {
+    out_nchw->clear();
+    *out_w = 0;
+    return;
+  }
+  const int cw = x1 - x0;
+  const int ch = y1 - y0;
   const int tw = ClampInt(static_cast<int>(std::lround(static_cast<float>(cw) * target_h / static_cast<float>(ch))),
                           target_h, max_w);
   *out_w = tw;

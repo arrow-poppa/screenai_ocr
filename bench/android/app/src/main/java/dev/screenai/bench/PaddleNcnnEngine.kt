@@ -68,6 +68,7 @@ class PaddleNcnnEngine(
         initForScript(script)
         val rgba = ScreenAiNative.bitmapToRgbaBytes(bitmap)
         val stageMs = DoubleArray(5)
+        val mismatchOut = arrayOfNulls<String>(1)
         val lines = PpocrNative.nativeNcnnRunPage(
             detPtr = detPtr,
             recPtr = recPtr,
@@ -86,6 +87,7 @@ class PaddleNcnnEngine(
             dict = recDict,
             parallelExtractors = parallelExtractors,
             stageMs = stageMs,
+            mismatchOut = mismatchOut,
         )
         return StageTimedResult(
             lines = lines.toList(),
@@ -94,6 +96,7 @@ class PaddleNcnnEngine(
             detPostMs = stageMs[2],
             recInfMs = stageMs[3],
             recPostMs = stageMs[4],
+            warning = mismatchOut[0],
         )
     }
 

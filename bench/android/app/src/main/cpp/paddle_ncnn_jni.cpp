@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -190,7 +191,7 @@ Java_dev_screenai_bench_PpocrNative_nativeNcnnRunPage(
     jbyteArray jrgba, jint origW, jint origH, jint detMaxSide, jint recH, jint recMaxW,
     jfloatArray jdetMean, jfloatArray jdetStd, jboolean detBgr,
     jfloatArray jrecMean, jfloatArray jrecStd, jboolean recBgr,
-    jobjectArray jdict, jint parallelExtractors, jdoubleArray jstageMs) {
+    jobjectArray jdict, jint parallelExtractors, jdoubleArray jstageMs, jobjectArray jmismatchOut) {
   auto* det = reinterpret_cast<NcnnNetHandle*>(detPtr);
   auto* rec = reinterpret_cast<NcnnNetHandle*>(recPtr);
   jclass str_cls = env->FindClass("java/lang/String");
@@ -209,6 +210,15 @@ Java_dev_screenai_bench_PpocrNative_nativeNcnnRunPage(
   const auto* rgba = reinterpret_cast<const uint8_t*>(rgba_bytes);
 
   double pre_ms = 0.0, det_inf_ms = 0.0, det_post_ms = 0.0, rec_inf_ms = 0.0, rec_post_ms = 0.0;
+  std::string mismatch_note;
+  auto record_mismatch = [&](const char* stage, const ncnn::Mat& m, size_t need) {
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+                  "NCNN output layout mismatch (%s): dims=%d w=%d h=%d c=%d elemsize=%zu elempack=%d total=%zu need=%zu",
+                  stage, m.dims, m.w, m.h, m.c, m.elemsize, m.elempack, m.total(), need);
+    LOGE("%s", buf);
+    if (mismatch_note.empty()) mismatch_note = buf;
+  };
 
   // 1. Det preprocess (shared C++)
   auto t0 = Clock::now();
@@ -233,15 +243,52 @@ Java_dev_screenai_bench_PpocrNative_nativeNcnnRunPage(
   }
   det_inf_ms += MsSince(t0);
 
-  // 3. Det postprocess (shared C++)
+  // 3. Det postprocess (shared C++) — validate Mat layout before memcpy
   t0 = Clock::now();
-  std::vector<float> prob_map(static_cast<size_t>(det_out.w) * det_out.h);
-  if (det_out.w > 0 && det_out.h > 0) {
-    const float* ch0 = det_out.channel(0);
-    std::memcpy(prob_map.data(), ch0, prob_map.size() * sizeof(float));
+  std::vector<ppocr::DetBox> boxes;
+  const size_t det_need = (det_out.w > 0 && det_out.h > 0)
+      ? static_cast<size_t>(det_out.w) * static_cast<size_t>(det_out.h)
+      : 0;
+  if (det_out.dims >= 2 && det_out.elempack == 1 && det_out.elemsize == sizeof(float) &&
+      det_need > 0 && det_out.total() >= det_need) {
+    std::vector<float> prob_map(det_need);
+    const ncnn::Mat plane0 = (det_out.dims >= 3) ? det_out.channel(0) : det_out;
+    if (plane0.data != nullptr && plane0.total() >= det_need) {
+      std::memcpy(prob_map.data(), plane0.data, det_need * sizeof(float));
+      boxes = ppocr::PostprocessDetDb(prob_map.data(), det_out.w, det_out.h, origW, origH);
+    } else {
+      record_mismatch("det_plane0", det_out, det_need);
+    }
+  } else {
+    record_mismatch("det_out", det_out, det_need);
   }
-  auto boxes = ppocr::PostprocessDetDb(prob_map.data(), det_out.w, det_out.h, origW, origH);
   det_post_ms += MsSince(t0);
+
+  auto decode_rec_mat = [&](const ncnn::Mat& rec_out, std::vector<std::string>& out_lines) {
+    const size_t rec_need = (rec_out.w > 1 && rec_out.h > 0)
+        ? static_cast<size_t>(rec_out.h) * static_cast<size_t>(rec_out.w)
+        : 0;
+    if (rec_out.dims < 2 || rec_out.elempack != 1 || rec_out.elemsize != sizeof(float) ||
+        rec_need == 0 || rec_out.total() < rec_need) {
+      record_mismatch("rec_out", rec_out, rec_need);
+      return;
+    }
+    const ncnn::Mat m2d = (rec_out.dims >= 3) ? rec_out.channel(0) : rec_out;
+    if (m2d.data == nullptr || m2d.h <= 0 || m2d.w <= 1 ||
+        m2d.total() < static_cast<size_t>(m2d.h) * static_cast<size_t>(m2d.w)) {
+      record_mismatch("rec_plane0", rec_out, rec_need);
+      return;
+    }
+    const int steps = m2d.h;
+    const int classes = m2d.w;
+    std::vector<float> logits(static_cast<size_t>(steps) * classes);
+    for (int s = 0; s < steps; ++s) {
+      std::memcpy(logits.data() + static_cast<size_t>(s) * classes, m2d.row(s),
+                  static_cast<size_t>(classes) * sizeof(float));
+    }
+    std::string text = ppocr::DecodeCtcGreedy(logits.data(), steps, classes, dict);
+    if (!text.empty()) out_lines.push_back(std::move(text));
+  };
 
   // 4. Rec loop: sequential (1 line/run) or 2 parallel extractors on the same ncnn::Net
   std::vector<std::string> lines;
@@ -253,54 +300,51 @@ Java_dev_screenai_bench_PpocrNative_nativeNcnnRunPage(
       int tw = 0;
     };
     t0 = Clock::now();
-    std::vector<CropItem> crops(boxes.size());
+    std::vector<CropItem> crops;
+    crops.reserve(boxes.size());
     for (size_t i = 0; i < boxes.size(); ++i) {
+      CropItem item;
       ppocr::PrepareRecCrop(rgba, origW, origH, boxes[i], recH, recMaxW, rec_mean, rec_std,
-                            recBgr == JNI_TRUE, &crops[i].nchw, &crops[i].tw);
+                            recBgr == JNI_TRUE, &item.nchw, &item.tw);
+      if (item.tw > 0 && item.nchw.size() >= static_cast<size_t>(3) * item.tw * recH) {
+        crops.push_back(std::move(item));
+      }
     }
     pre_ms += MsSince(t0);
 
-    t0 = Clock::now();
-    std::vector<ncnn::Mat> rec_outs(boxes.size());
-    std::atomic<size_t> next_idx{0};
+    if (!crops.empty()) {
+      t0 = Clock::now();
+      std::vector<ncnn::Mat> rec_outs(crops.size());
+      std::atomic<size_t> next_idx{0};
 
-    auto worker = [&]() {
-      while (true) {
-        const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
-        if (i >= crops.size()) break;
-        const int tw = crops[i].tw;
-        ncnn::Mat rec_in(tw, recH, 3);
-        const size_t rec_hw = static_cast<size_t>(tw) * recH;
-        for (int c = 0; c < 3; ++c) {
-          std::memcpy(rec_in.channel(c), crops[i].nchw.data() + c * rec_hw, rec_hw * sizeof(float));
+      auto worker = [&]() {
+        while (true) {
+          const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+          if (i >= crops.size()) break;
+          const int tw = crops[i].tw;
+          ncnn::Mat rec_in(tw, recH, 3);
+          const size_t rec_hw = static_cast<size_t>(tw) * recH;
+          for (int c = 0; c < 3; ++c) {
+            std::memcpy(rec_in.channel(c), crops[i].nchw.data() + c * rec_hw, rec_hw * sizeof(float));
+          }
+          ncnn::Extractor ex = rec->net.create_extractor();
+          ex.input(rec->input_name.c_str(), rec_in);
+          ex.extract(rec->output_name.c_str(), rec_outs[i]);
         }
-        ncnn::Extractor ex = rec->net.create_extractor();
-        ex.input(rec->input_name.c_str(), rec_in);
-        ex.extract(rec->output_name.c_str(), rec_outs[i]);
-      }
-    };
+      };
 
-    std::thread th0(worker);
-    std::thread th1(worker);
-    th0.join();
-    th1.join();
-    rec_inf_ms += MsSince(t0);
+      std::thread th0(worker);
+      std::thread th1(worker);
+      th0.join();
+      th1.join();
+      rec_inf_ms += MsSince(t0);
 
-    t0 = Clock::now();
-    for (const auto& rec_out : rec_outs) {
-      if (rec_out.h > 0 && rec_out.w > 1) {
-        const int steps = rec_out.h;
-        const int classes = rec_out.w;
-        std::vector<float> logits(static_cast<size_t>(steps) * classes);
-        for (int s = 0; s < steps; ++s) {
-          std::memcpy(logits.data() + static_cast<size_t>(s) * classes, rec_out.row(s),
-                      static_cast<size_t>(classes) * sizeof(float));
-        }
-        std::string text = ppocr::DecodeCtcGreedy(logits.data(), steps, classes, dict);
-        if (!text.empty()) lines.push_back(std::move(text));
+      t0 = Clock::now();
+      for (const auto& rec_out : rec_outs) {
+        decode_rec_mat(rec_out, lines);
       }
+      rec_post_ms += MsSince(t0);
     }
-    rec_post_ms += MsSince(t0);
   } else {
     std::vector<float> rec_nchw;
     for (const auto& box : boxes) {
@@ -309,6 +353,7 @@ Java_dev_screenai_bench_PpocrNative_nativeNcnnRunPage(
       ppocr::PrepareRecCrop(rgba, origW, origH, box, recH, recMaxW, rec_mean, rec_std,
                             recBgr == JNI_TRUE, &rec_nchw, &tw);
       pre_ms += MsSince(t0);
+      if (tw <= 0 || rec_nchw.size() < static_cast<size_t>(3) * tw * recH) continue;
 
       t0 = Clock::now();
       ncnn::Mat rec_in(tw, recH, 3);
@@ -325,17 +370,7 @@ Java_dev_screenai_bench_PpocrNative_nativeNcnnRunPage(
       rec_inf_ms += MsSince(t0);
 
       t0 = Clock::now();
-      if (rec_out.h > 0 && rec_out.w > 1) {
-        const int steps = rec_out.h;
-        const int classes = rec_out.w;
-        std::vector<float> logits(static_cast<size_t>(steps) * classes);
-        for (int s = 0; s < steps; ++s) {
-          std::memcpy(logits.data() + static_cast<size_t>(s) * classes, rec_out.row(s),
-                      static_cast<size_t>(classes) * sizeof(float));
-        }
-        std::string text = ppocr::DecodeCtcGreedy(logits.data(), steps, classes, dict);
-        if (!text.empty()) lines.push_back(std::move(text));
-      }
+      decode_rec_mat(rec_out, lines);
       rec_post_ms += MsSince(t0);
     }
   }
@@ -344,6 +379,11 @@ Java_dev_screenai_bench_PpocrNative_nativeNcnnRunPage(
 
   double stages[5] = {pre_ms, det_inf_ms, det_post_ms, rec_inf_ms, rec_post_ms};
   env->SetDoubleArrayRegion(jstageMs, 0, 5, stages);
+  if (jmismatchOut && env->GetArrayLength(jmismatchOut) >= 1 && !mismatch_note.empty()) {
+    jstring jnote = env->NewStringUTF(mismatch_note.c_str());
+    env->SetObjectArrayElement(jmismatchOut, 0, jnote);
+    env->DeleteLocalRef(jnote);
+  }
 
   jobjectArray out_arr = env->NewObjectArray(static_cast<jsize>(lines.size()), str_cls, nullptr);
   for (size_t i = 0; i < lines.size(); ++i) {

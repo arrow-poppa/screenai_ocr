@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 <resources>
-    <string name="app_name">ScreenAI Bench (5F)</string>
+    <string name="app_name">ScreenAI Bench (v4.1)</string>
     <string name="packs_header">Language Packs (Base/Latin always required; tap Delete per script):</string>
     <string name="btn_download_selected">Download sel.</string>
     <string name="btn_download_all">Download all</string>
@@ -10,8 +10,11 @@
     <string name="btn_download_paddle_ncnn">Paddle NCNN models</string>
     <string name="btn_download_indra">Indra models</string>
     <string name="btn_run_all">Run all</string>
+    <string name="btn_resume">Resume</string>
     <string name="btn_copy">Copy results</string>
+    <string name="btn_copy_partial">Copy partial</string>
+    <string name="btn_copy_crash">Copy crash report</string>
     <string name="btn_import_lode">Import LODE zip</string>
     <string name="btn_gallery_compare">Gallery side-by-side</string>
-    <string name="results_hint">Markdown comparison results will appear here...</string>
+    <string name="results_hint">Markdown comparison results or crash forensics will appear here...</string>
 </resources>
