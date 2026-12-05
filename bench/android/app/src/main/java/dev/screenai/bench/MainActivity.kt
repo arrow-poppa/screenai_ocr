@@ -131,7 +131,7 @@ class MainActivity : AppCompatActivity() {
         llSections.removeAllViews()
         sectionCheckboxes.clear()
         val hdr = TextView(this).apply {
-            text = "Sections (default all on):"
+            text = "Sections:"
             textSize = 10f
             setPadding(2, 1, 2, 1)
         }
@@ -140,7 +140,7 @@ class MainActivity : AppCompatActivity() {
             val cb = CheckBox(this).apply {
                 text = sec.label
                 textSize = 10f
-                isChecked = true
+                isChecked = sec.defaultEnabled
             }
             llSections.addView(cb)
             sectionCheckboxes[sec] = cb

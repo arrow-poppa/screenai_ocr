@@ -6,11 +6,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-enum class BenchSection(val id: String, val label: String) {
+enum class BenchSection(val id: String, val label: String, val defaultEnabled: Boolean = true) {
     SCREENAI("screenai", "ScreenAI"),
     PADDLE_ORT_UNBATCHED("paddle_ort_unbatched", "Paddle ORT unbatched"),
     PADDLE_ORT_BATCHED("paddle_ort_batched", "Paddle ORT batched"),
-    XNNPACK("xnnpack", "XNNPACK"),
+    XNNPACK("xnnpack", "XNNPACK (experimental, crashed on G96 in v4)", defaultEnabled = false),
     INDRA("indra", "Indra"),
     PADDLE_NCNN("paddle_ncnn", "Paddle NCNN"),
     NCNN_PARALLEL("ncnn_parallel", "NCNN 2-parallel"),
